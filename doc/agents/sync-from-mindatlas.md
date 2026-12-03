@@ -39,7 +39,7 @@
 
 | 日期 | 本仓提交 | 源提交 | 内容 |
 |---|---|---|---|
-| 2026-12-03 | 09cde74 | f1c0e15f+e21e88f7+0ddddaef+9ad54365+dfe0e9d3+f6216b27+6c196a9e+25925e04 | 七项批量同步：问答提速四件套（判定收窄/意图合并/answer 流式）／图谱零命中三层修复+范围外拦截补遗／uuid 改名 3564 个（脚本+实际执行）／结论卡真流式（conclusion_delta）／链路追踪充实（phases/异步徽标）／单文件整块模式。适配差异：chat_stream 按本仓单端点架构（无主备链）；graph_store 按本仓 TEXT[] 数组（非 jsonb）；标题并发跳过（本仓已有自落库版）；chromeless 修复不适用；**两处源仓潜伏 bug 按本仓测试实证修正**——① fullChunk 的 `_vec_override` 赋值提升到续跑/解析分岔前（源仓放在解析分支内，断点续跑+向量开启会 UnboundLocalError）；② metrology 四份测试的 FakeCtx 补 `trace` 方法（源仓 dfe0e9d3 只更新了 test_metrology_assistant.py，flows/generic_core/config_api 三份源仓自己也缺、测试是红的，本仓补齐）。验证：全量 pytest 2507 过（8 败=deploy_config 基线既有 python3 环境性） |
+| 2026-12-03 | fa00880 | f1c0e15f+e21e88f7+0ddddaef+9ad54365+dfe0e9d3+f6216b27+6c196a9e+25925e04 | 七项批量同步：问答提速四件套（判定收窄/意图合并/answer 流式）／图谱零命中三层修复+范围外拦截补遗／uuid 改名 3564 个（脚本+实际执行）／结论卡真流式（conclusion_delta）／链路追踪充实（phases/异步徽标）／单文件整块模式。适配差异：chat_stream 按本仓单端点架构（无主备链）；graph_store 按本仓 TEXT[] 数组（非 jsonb）；标题并发跳过（本仓已有自落库版）；chromeless 修复不适用；**两处源仓潜伏 bug 按本仓测试实证修正**——① fullChunk 的 `_vec_override` 赋值提升到续跑/解析分岔前（源仓放在解析分支内，断点续跑+向量开启会 UnboundLocalError）；② metrology 四份测试的 FakeCtx 补 `trace` 方法（源仓 dfe0e9d3 只更新了 test_metrology_assistant.py，flows/generic_core/config_api 三份源仓自己也缺、测试是红的，本仓补齐）。验证：全量 pytest 2507 过（8 败=deploy_config 基线既有 python3 环境性） |
 | 2026-11-27 | f6296cd | — | kg 跨库补检 chunks 注入 kbId/kbName（下载按钮修复） |
 | 2026-11-27 | 3c30ae5 | 源仓裁决 | 移除业务查询二跳详情，focus 全链路下线 |
 | 2026-11-27 | 37cea40 → 594a9f3 | cba8d714 → 8ae9f8c8 | 价目卡不出示条目编号列——同步后源仓回退，本仓跟随回退，两抵 |
