@@ -120,6 +120,33 @@ class StreamManager:
             self._queue.put_nowait, SSEEvent("__heartbeat__", {})
         )
 
+    def answer_delta(self, text: str):
+        """推送回答增量事件(线程安全,可从工作线程调用)。
+
+        kg.answer 流式生成期间的打字机通道:每段增量一条事件,前端渐进
+        渲染;最终 result 事件带完整答案整体替换——delta 只管展示快,
+        权威数据仍走 result(前端渲染以 result 为准)。
+        """
+        self._loop.call_soon_threadsafe(
+            self._queue.put_nowait, SSEEvent("answer_delta", {"delta": text}, seq=self._next_seq())
+        )
+
+    def conclusion_delta(self, payload: Dict[str, Any]):
+        """推送结论卡增量事件(线程安全,可从工作线程调用)。
+
+        强检/检测耗时/资质结论卡流式生成期间的打字机通道(与筑基侧
+        6c196a9e 同源,2026-12-03):payload 是结构化字段事件 dict——
+          {"field":"decision","value":...}          枚举字段完成(只发一次)
+          {"field":"conclusion","delta":...}        结论文本增量
+          {"field":"evidence_item","index":n,"item":{...}}  依据条目完成
+          {"field":"suggestion","delta":...}        建议文本增量
+        与 answer_delta 同款契约:delta 只管展示快,权威数据仍走 result
+        (最终卡片以校验通过的结果整体替换)。
+        """
+        self._loop.call_soon_threadsafe(
+            self._queue.put_nowait, SSEEvent("conclusion_delta", payload, seq=self._next_seq())
+        )
+
     def stage(self, stage: str, message: str, **extra):
         """推送阶段进度事件（线程安全，可从工作线程调用）。
 

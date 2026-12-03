@@ -69,7 +69,16 @@ class TestAnswerBumpsHits:
 
         retrieval.answer_question(env.app_state, kb, "问题", retrieved=fake_retrieved)
 
-        by_seq = {r["seq"]: r for r in store.list_chunks(doc["id"])}
+        # 统计已转后台守护线程(与筑基侧 9ad54365 同源):轮询等待落库(至多 2s)
+        import time as _t
+
+        _deadline = _t.time() + 2.0
+        by_seq = {}
+        while _t.time() < _deadline:
+            by_seq = {r["seq"]: r for r in store.list_chunks(doc["id"])}
+            if by_seq.get(0, {}).get("hitCount"):
+                break
+            _t.sleep(0.05)
         assert by_seq[0]["hitCount"] == 1   # 被引用 +1
         assert by_seq[1]["hitCount"] == 0   # 未引用不动
 

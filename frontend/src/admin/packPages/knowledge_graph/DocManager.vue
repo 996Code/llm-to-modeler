@@ -160,6 +160,16 @@
             <a-tooltip title="强制重导:忽略已有进度与内容判断,全部重抽(本体变更后用)">
               <a @click="doImport(record, true)"><RedoOutlined /></a>
             </a-tooltip>
+            <!-- 整块模式切换(与筑基侧 25925e04 同源,2026-12-03):图标态
+                 (品牌色=开),点击弹确认,确认才调接口(metadata.fullChunk +
+                 强制重解析),取消状态不变 -->
+            <a-tooltip :title="fullChunkOn(record)
+                ? '整块模式:开——整文档单块解析,检索原样整块返回(点击关闭并重新解析)'
+                : '整块模式:关——开启后整文档单块解析,适合整表类短文档(≤4000字)'">
+              <a :class="{ 'dm-fullchunk-off': !fullChunkOn(record) }" @click="askToggleFullChunk(record)">
+                <BlockOutlined />
+              </a>
+            </a-tooltip>
             <a-tooltip title="块明细:逐块查看导入状态,定向重试失败块">
               <a @click="openChunks(record)"><UnorderedListOutlined /></a>
             </a-tooltip>
@@ -311,12 +321,12 @@
 import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import type { UploadChangeParam } from 'ant-design-vue'
-import {BarChartOutlined, CheckCircleOutlined, CloseCircleOutlined, CloudUploadOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, EyeOutlined, FileTextOutlined, InboxOutlined, QuestionCircleOutlined, RedoOutlined, ReloadOutlined, SettingOutlined, UnorderedListOutlined} from '@ant-design/icons-vue'
+import {BarChartOutlined, BlockOutlined, CheckCircleOutlined, CloseCircleOutlined, CloudUploadOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, EyeOutlined, FileTextOutlined, InboxOutlined, QuestionCircleOutlined, RedoOutlined, ReloadOutlined, SettingOutlined, UnorderedListOutlined} from '@ant-design/icons-vue'
 import {
   KgChunkParams, KgDocument, TaskItem, batchDeleteKgDocuments, deleteKgDocument,
   downloadKgDocument, fetchKgChunkExtraction, fetchKgChunkText, fetchKgChunks, fetchKgDocuments,
   fetchKgUsage, fetchTask, importKgAll, importKgDocument, retryKgChunks,
-  setKgDocMetadata, updateKgChunk, updateKgKb, uploadKgDocuments,
+  setKgDocMetadata, toggleKgDocumentFullChunk, updateKgChunk, updateKgKb, uploadKgDocuments,
 } from '../../api'
 import type { KgChunkExtraction, KgChunkItem, KgChunksPayload } from '../../api'
 import type { LoadSafely } from '../../components/loadSafely'
@@ -616,6 +626,41 @@ async function doImport(doc: KgDocument, force: boolean) {
   await load()
 }
 
+// ── 整块模式开关(与筑基侧 25925e04 同源,2026-12-03):单文件
+// "解析不切断" ─────────────────────────────────────────────
+// 开=metadata.fullChunk 标记 + 强制重解析:分段参数顶到上限,短表格类
+// 文档(强检目录整表、资质清单等)成单父块+单子块,检索侧无 # 子块的块
+// 原样整块返回(不回带父窗)——整表全文完整进证据。关=常规分段。
+// 超长文档由分段上限自然兜底(不会无限整块)。
+
+function fullChunkOn(doc: KgDocument): boolean {
+  return !!(doc.docMetadata as Record<string, unknown> | undefined)?.fullChunk
+}
+
+async function askToggleFullChunk(doc: KgDocument) {
+  const next = !fullChunkOn(doc)
+  const { Modal } = await import('ant-design-vue')
+  const ok = await new Promise<boolean>((resolve) => {
+    Modal.confirm({
+      title: next ? '开启整块模式' : '关闭整块模式',
+      content: next
+        ? '将按整文档单块重新解析该文档,检索原样返回整块(适合整表类短文档;超长文档自动回退常规分段)。'
+        : '将按常规分段重新解析该文档,检索恢复子块召回。',
+      okText: next ? '开启并重新解析' : '关闭并重新解析',
+      cancelText: '取消',
+      onOk: () => resolve(true), onCancel: () => resolve(false),
+    })
+  })
+  if (!ok) return
+  await loadSafely(async () => {
+    await toggleKgDocumentFullChunk(props.kbId, doc.id, next)
+    message.info(next
+      ? '已开启整块模式,重新解析中(进度见下方与「任务中心」)'
+      : '已关闭整块模式,重新解析中(进度见下方与「任务中心」)')
+  })
+  await load()
+}
+
 async function doImportAll() {
   importingAll.value = true
   await loadSafely(async () => {
@@ -883,6 +928,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
 :deep(.ant-table a:hover) { color: var(--brand-ink); background: var(--brand-tint); }
 .dm-danger { color: var(--danger); }
 .dm-danger:hover { color: var(--danger); background: var(--danger-tint); }
+/* 整块模式:关=置灰(该行操作图标默认品牌蓝,置灰才可辨),开=默认蓝 */
+.dm-fullchunk-off { color: #9ca3af; }
 .dm-mono { font-family: 'SF Mono', Menlo, Consolas, monospace; font-size: 12px; color: var(--ink-2); }
 .dm-counts { font-size: 13px; color: var(--ink-2); }
 .dm-done { color: var(--ok); font-size: 12px; font-weight: 600; }

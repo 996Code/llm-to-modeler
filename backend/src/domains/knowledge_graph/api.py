@@ -995,6 +995,43 @@ async def import_documents(kb_id: str, request: Request, payload: Dict[str, Any]
     return {"tasks": tasks_created, "skipped": skipped}
 
 
+@router.post("/kbs/{kb_id}/documents/{doc_id}/full-chunk",
+             dependencies=[Depends(admin_required)])
+async def set_document_full_chunk(kb_id: str, doc_id: str,
+                                  request: Request, payload: Dict[str, Any] = None):
+    """单文件整块模式开关(与筑基侧 25925e04 同源,2026-12-03 管理端
+    文档行按钮)。
+
+    doc_metadata.fullChunk 标记 + 强制重新解析:开启后该文档按分段上限
+    解析——短表格类文档(强检目录整表等)成单父块+单子块,检索原样整块
+    返回(不回带父窗);关闭恢复常规分段。默认关闭,只按文件粒度生效。
+    超长文档由分段上限自然兜底(不会无限整块)。
+    """
+    _kb_or_404(request, kb_id)
+    _task_manager_or_503(request)
+    enabled = bool((payload or {}).get("enabled"))
+    store = runtime.get_kg_store(request.app.state)
+    doc = store.get_document(doc_id)
+    if not doc or doc["kbId"] != kb_id:
+        raise HTTPException(404, f"文档不存在: {doc_id}")
+    metadata = dict(doc.get("docMetadata") or {})
+    if enabled:
+        metadata["fullChunk"] = True
+    else:
+        metadata.pop("fullChunk", None)
+    store.set_doc_metadata(doc_id, kb_id, metadata)
+
+    from domains.knowledge_graph import tasks
+
+    task = tasks.submit_import(request.app.state, kb_id, doc_id, force=True)
+    return {
+        "ok": True,
+        "docId": doc_id,
+        "fullChunk": enabled,
+        "task": task,
+    }
+
+
 @router.post("/kbs/{kb_id}/schema/induce", dependencies=[Depends(admin_required)])
 async def induce_schema(kb_id: str, request: Request, payload: Dict[str, Any] = None):
     """发起本体归纳任务(抽样 → LLM 归纳 → 存为待审提案)。"""

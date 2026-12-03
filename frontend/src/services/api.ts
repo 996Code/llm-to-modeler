@@ -239,6 +239,10 @@ export async function sendChatbiFeedback(
 export interface SSECallbacks {
   onStage?: (stage: string, message: string) => void              // 阶段进度更新
   onPipelineDefinition?: (tool: string, steps: any[]) => void     // 后端下发 pipeline 步骤定义
+  onAnswerDelta?: (delta: string) => void                         // 回答增量(打字机;result 才是权威数据)
+  /** 结论卡增量(强检/检测耗时/资质流式):data 为结构化字段事件
+   *  {field,value|delta|index,item?}，result 仍是权威数据(2026-12-03) */
+  onConclusionDelta?: (data: Record<string, any>) => void
   onResult?: (result: SSEResult) => void                          // 收到最终结果
   onError?: (error: string) => void                               // 出错
   onDone?: () => void                                             // 流结束
@@ -397,6 +401,14 @@ async function streamSSE(
           break
         case 'pipeline_definition':
           callbacks.onPipelineDefinition?.(event.data.tool, event.data.steps)
+          break
+        case 'answer_delta':
+          // 回答增量(打字机):渐进渲染;最终 result 事件带完整答案整体替换
+          callbacks.onAnswerDelta?.(String(event.data.delta ?? ''))
+          break
+        case 'conclusion_delta':
+          // 结论卡增量(2026-12-03):event.data 已是 JSON 对象,透传给 store 合并
+          callbacks.onConclusionDelta?.(event.data ?? {})
           break
         case 'result':
           callbacks.onResult?.(event.data)

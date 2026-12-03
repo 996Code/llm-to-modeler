@@ -297,31 +297,47 @@
       <!-- ===== Pipeline 进度卡片（流式生成中显示） ===== -->
       <!-- 仅在 store.streaming=true（后端正在处理）时渲染 -->
       <div v-if="store.streaming" class="pipeline-card">
-        <div class="pipeline-header">
-          <!-- 思考动画：三个圆点依次闪烁，纯视觉反馈 -->
-          <div class="thinking-dots">
-            <span></span><span></span><span></span>
-          </div>
-          <!-- 阶段提示文案（store.stageMessage），没有就兜底「正在思考...」 -->
-          <span class="pipeline-title">{{ store.stageMessage || '正在思考...' }}</span>
-        </div>
-        <div class="pipeline-steps">
-          <!-- 遍历计算后的步骤列表（含 status：pending/active/done） -->
-          <div
-            v-for="step in pipelineSteps"
-            :key="step.key"
-            class="pipeline-step"
-            :class="step.status"
-          >
-            <!-- 步骤指示器：根据状态显示对勾/脉冲点/序号 -->
-            <div class="step-indicator">
-              <CheckOutlined v-if="step.status === 'done'" />
-              <span v-else-if="step.status === 'active'" class="step-pulse"></span>
-              <span v-else class="step-num">{{ step.index }}</span>
+        <!-- 回答增量(打字机):kg.answer 流式 delta 渐进渲染。正文一旦
+             开始出现,进度卡头部(思考点/阶段文案)整体退场——进度与正文
+             同屏会互相挤压观感差;result 到达后本块消失、权威答案随消息渲染 -->
+        <div v-if="store.streamingAnswer" class="streaming-answer md-content"
+             v-html="renderMarkdown(store.streamingAnswer)" @click="onMdRefClick"></div>
+        <!-- 结论卡增量(与筑基侧 6c196a9e 同源,2026-12-03 强检/检测耗时/
+             资质流式):conclusion_delta 字段级事件渐进渲染流式结论卡,
+             退场规则与上方正文打字机一致;result 到达后本卡消失、权威
+             结论卡(ResultCard)随消息渲染 -->
+        <StreamingConclusionCard
+          v-else-if="store.streamingConclusion"
+          :state="store.streamingConclusion"
+          :render-markdown="renderMarkdown"
+        />
+        <template v-else>
+          <div class="pipeline-header">
+            <!-- 思考动画：三个圆点依次闪烁，纯视觉反馈 -->
+            <div class="thinking-dots">
+              <span></span><span></span><span></span>
             </div>
-            <span class="step-label">{{ step.label }}</span>
+            <!-- 阶段提示文案（store.stageMessage），没有就兜底「正在思考...」 -->
+            <span class="pipeline-title">{{ store.stageMessage || '正在思考...' }}</span>
           </div>
-        </div>
+          <div class="pipeline-steps">
+            <!-- 遍历计算后的步骤列表（含 status：pending/active/done） -->
+            <div
+              v-for="step in pipelineSteps"
+              :key="step.key"
+              class="pipeline-step"
+              :class="step.status"
+            >
+              <!-- 步骤指示器：根据状态显示对勾/脉冲点/序号 -->
+              <div class="step-indicator">
+                <CheckOutlined v-if="step.status === 'done'" />
+                <span v-else-if="step.status === 'active'" class="step-pulse"></span>
+                <span v-else class="step-num">{{ step.index }}</span>
+              </div>
+              <span class="step-label">{{ step.label }}</span>
+            </div>
+          </div>
+        </template>
       </div>
     </div>
 
@@ -374,6 +390,7 @@ import { resultLabels } from '../../plugins/resultLabels'
 import type { FormConfig, ClarificationQuestion, ClarificationOption } from '../../types'
 // 子组件：输入框
 import ChatInput from './ChatInput.vue'
+import StreamingConclusionCard from './StreamingConclusionCard.vue'
 import KgGraphCard from './KgGraphCard.vue'
 import BiChartCard from './BiChartCard.vue'
 import { exportQueryToExcel } from '../../utils/exportExcel'
@@ -1551,6 +1568,17 @@ watch(() => store.currentConversation?.id, (convId) => {
   border: 1px solid var(--border-color-lighter);
   border-radius: var(--radius-lg);
   padding: 14px 18px;
+}
+/* 回答增量(打字机):md-content 同款排版,底部光标提示仍在生成 */
+.streaming-answer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-color-lighter, #e5e7eb);
+}
+.streaming-answer::after {
+  content: '▌';
+  color: var(--color-primary, #1677ff);
+  animation: thinking 1s infinite;
 }
 .thinking-dots {
   display: flex;

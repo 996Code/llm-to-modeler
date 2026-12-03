@@ -336,6 +336,26 @@ def chunk_params_for(app_state, kb: Optional[Dict[str, Any]]) -> Dict[str, int]:
     return out
 
 
+def chunk_params_for_document(
+    app_state, kb: Optional[Dict[str, Any]], doc: Optional[Dict[str, Any]]
+) -> Tuple[Dict[str, int], Optional[int]]:
+    """库级分段参数 + 单文件整块模式覆盖(与筑基侧 25925e04 同源,
+    2026-12-03 管理端文档行开关)。
+
+    doc_metadata.fullChunk=true 时把分段参数顶到上限——短表格类文档
+    (强检目录整表、资质清单等)解析为单父块+单子块:检索侧无 # 子块的块
+    原样整块返回(不回带父窗、不参与同父去重),整表全文完整进证据。
+    文档超长时上限(8000/16000/4000)自然兜底,等同"大分段配置",不会
+    无限整块。默认关闭(库配置原样),只按文件粒度生效。
+    返回 (分段参数, 向量子块覆盖值;未开启时覆盖为 None=随库配置)。
+    """
+    params = chunk_params_for(app_state, kb)
+    if not (doc or {}).get("docMetadata", {}).get("fullChunk"):
+        return params, None
+    params = {k: _CHUNK_PARAM_CEILINGS[k] for k in params}
+    return params, params["vector_subchunk_chars"]
+
+
 def embed_model_for(app_state) -> str:
     """当前 embedding 模型口径(建库预填与 _prepare_vector 校验同源)。
 
@@ -404,6 +424,13 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
                kb=kb["name"], force=force,
                previous_status=doc["importStatus"])
     store.update_document(doc_id, import_status="importing", error="")
+
+    # 单文件整块模式(doc_metadata.fullChunk,管理端文档行开关;与筑基
+    # 侧 25925e04 同源):覆盖分段参数并让后续向量子切也用同一覆盖值
+    # (见 _vectorize_chunks)。赋值放在续跑/新解析分岔之前——续跑路径的
+    # 启动期对账/批内补写同样引用 _vec_override(源仓把赋值放解析分支内,
+    # 断点续跑+向量开启会 UnboundLocalError,本仓按测试实证修正)
+    _cp, _vec_override = chunk_params_for_document(app_state, kb, doc)
 
     # 2) 解析 + 切块(结构感知)——先于清理:清理是否执行取决于是否存在
     #    可续跑的已完成块,必须先拿到 chunk 状态才能决定。
@@ -474,7 +501,6 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
         handle.log(f"文档解析: {raw_len}B → {len(text)} 字符({doc['filename'].rsplit('.', 1)[-1]} 格式)",
                    raw_bytes=raw_len, text_chars=len(text))
 
-        _cp = chunk_params_for(app_state, kb)
         chunks = chunk_text(
             text,
             target_chars=_cp["chunk_target_chars"],
@@ -560,7 +586,8 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
     # 用户诉求"重启时先检查已处理的是否正确,不正确补全"。
     if vector_ready and done_before and not targeted:
         _backfill_vectors(handle, app_state, store, kb, doc_id, conv_id,
-                          stage_label="启动期对账")
+                          stage_label="启动期对账",
+                          vector_subchunk_override=_vec_override)
     _eff_model = getattr(llm, "chat_model", "")
     handle.log(
         f"抽取配置: 批大小 {batch_size} / 批内并行 {concurrency} / 单块重试 {max_retries} "
@@ -832,7 +859,9 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
             # 向量补写(chunk 原文向量化,与抽取结果无关;失败只告警)
             vec_rows = 0
             if vector_ready:
-                vec_rows = _vectorize_chunks(handle, app_state, store, kb, batch, conv_id)
+                vec_rows = _vectorize_chunks(
+                    handle, app_state, store, kb, batch, conv_id,
+                    vector_subchunk_override=_vec_override)
 
             done_count = done_before + (batch_start + len(batch))
             pct = _W_PARSE + _W_VECTOR + int(_W_EXTRACT * done_count / max(1, total))
@@ -859,7 +888,8 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
     # 跳过 done 块——缺口因此永久留存(该块不参与向量召回)。这里按
     # 向量实存反向核对补齐,幂等(无缺口时一次 query 零成本返回)。
     if vector_ready:
-        _backfill_vectors(handle, app_state, store, kb, doc_id, conv_id)
+        _backfill_vectors(handle, app_state, store, kb, doc_id, conv_id,
+                          vector_subchunk_override=_vec_override)
 
     # 5.6) 收尾图谱侧别名去争议(幂等):入库前校验只拦本批,历史遗留/
     # 旧版导入的泛称别名仍在图里——词表从图渲染,不清掉会持续回喂给
@@ -1111,13 +1141,19 @@ def _prepare_vector(handle, app_state, store, kb: Dict, conv_id: str) -> bool:
         raise RuntimeError(f"向量准备失败: {e}") from e
 
 
-def _vectorize_chunks(handle, app_state, store, kb: Dict, chunks: List[Dict], conv_id: str) -> int:
+def _vectorize_chunks(
+    handle, app_state, store, kb: Dict, chunks: List[Dict], conv_id: str,
+    vector_subchunk_override: Optional[int] = None,
+) -> int:
     """把一批 chunk 向量化并 upsert(失败只告警,不阻断导入)。返回写入条数。
 
     子块粒度:抽取块可以是整章(万级字符),而 embedding 输入有限(本地
     bge-m3 实际 4096 token 截断,长块尾部对向量隐形 + 单向量长文语义稀释)
     ——按 vector_subchunk_chars(默认 1200)子切后逐段 embed,子块 id 挂
     父块(f"{chunk_id}#i")。抽取按章,召回按段。
+
+    vector_subchunk_override:单文件整块模式覆盖值(与筑基侧 25925e04 同源,
+    2026-12-03 管理端文档行开关);None=随库配置。
     """
     try:
         # 默认 4 段/批(原 16):bge-m3 CPU 推理的 ONNX Arena 峰值与批大小
@@ -1126,7 +1162,10 @@ def _vectorize_chunks(handle, app_state, store, kb: Dict, chunks: List[Dict], co
         # 本就吃不满并发(2 线程 intra_op),段吞吐损失很小;内存上限只是
         # 保险丝,不是给浪费买单的
         embed_batch = max(1, int(_cfg(app_state, "embed_batch_size", 4)))
-        sub_size = max(300, chunk_params_for(app_state, kb)["vector_subchunk_chars"])
+        sub_size = max(
+            300,
+            vector_subchunk_override
+            or chunk_params_for(app_state, kb)["vector_subchunk_chars"])
         vector_store = runtime.get_vector(app_state)
         rows = []
         for c in chunks:
@@ -1178,11 +1217,15 @@ def _missing_vector_chunks(app_state, store, kb: Dict, doc_id: str) -> List[Dict
 
 
 def _backfill_vectors(handle, app_state, store, kb: Dict, doc_id: str,
-                      conv_id: str, stage_label: str = "向量缺口补偿") -> int:
+                      conv_id: str, stage_label: str = "向量缺口补偿",
+                      vector_subchunk_override: Optional[int] = None) -> int:
     """向量缺口补偿:图已入(done)但向量缺失的块补写(判定见 _missing_vector_chunks)。
 
     stage_label: 日志措辞——启动期对账(任务开头还欠账)或收尾补偿
     (当批写入失败的兜底)。
+
+    vector_subchunk_override: 单文件整块模式覆盖值(与主路同口径,防补偿
+    段按库默认子切与已写子块粒度不一致;与筑基侧 25925e04 同源)。
     """
     try:
         missing = _missing_vector_chunks(app_state, store, kb, doc_id)
@@ -1190,7 +1233,8 @@ def _backfill_vectors(handle, app_state, store, kb: Dict, doc_id: str,
             return 0
         handle.log(f"{stage_label}: {len(missing)} 块已入图但缺向量,补写中",
                    level="warn", rows=len(missing))
-        n = _vectorize_chunks(handle, app_state, store, kb, missing, conv_id)
+        n = _vectorize_chunks(handle, app_state, store, kb, missing, conv_id,
+                              vector_subchunk_override=vector_subchunk_override)
         if n:
             handle.log(f"{stage_label}完成: 补写 {n} 段向量", rows=n)
         return n

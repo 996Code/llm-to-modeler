@@ -132,12 +132,15 @@ function fmtQueryEmbed(item: TraceCallLike): DetailSection[] {
   const req = item.requestData || {} as any
   const resp = item.responseData || {} as any
   const rows: [string, string][] = []
+  // 文本预览(与筑基侧 f6216b27 同源):链路行可读——"向量化了什么"一眼可见
+  if (req.text) rows.push(['文本', clip(req.text, 120)])
   // 有啥字段拼啥段,缺的跳过——缓存命中路径曾缺 chars/dim,渲染出
   // "输入 ? 条 · ? 字"被当成乱码(后端已补齐字段,此处兜底不再输出问号)
   const inParts: string[] = []
   if (req.count != null) inParts.push(`${req.count} 条`)
   if (req.chars != null) inParts.push(`${req.chars} 字`)
   if (req.backend) inParts.push(req.backend === 'local' ? '本地模型' : String(req.backend))
+  if (req.cache_hit) inParts.push('缓存命中')
   if (inParts.length) rows.push(['输入', inParts.join(' · ')])
   const outParts: string[] = []
   if (resp.count != null) outParts.push(`${resp.count} 条`)

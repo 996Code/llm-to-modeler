@@ -284,6 +284,18 @@ async def stream_graph(
                                 data.get("steps", []),
                             )
 
+                        elif event_type == "answer_delta":
+                            # 回答增量(打字机):kg.answer 流式 delta 的
+                            # 列表兜底通道——实时通道绑定失败时走这里
+                            sm.answer_delta(event.get("data", {}).get("delta", ""))
+
+                        elif event_type == "conclusion_delta":
+                            # 结论卡增量(与筑基侧 6c196a9e 同源):列表兜底
+                            # 通道,与实时通道 _realtime 内 conclusion_delta
+                            # 分支同款;payload 即结构化字段事件 dict
+                            data = event.get("data", {})
+                            sm.conclusion_delta(data if isinstance(data, dict) else {})
+
                         elif event_type == "result":
                             # 最终结果:工具完成的产物
                             # 注意 result 是异步推送的,要用 call_soon_threadsafe
@@ -347,6 +359,13 @@ async def stream_graph(
                     try:
                         if kind == "pipeline_definition":
                             sm.pipeline_definition(payload.get("tool", ""), payload.get("steps", []))
+                        elif kind == "answer_delta":
+                            # 回答增量(打字机):payload 即 delta 文本
+                            sm.answer_delta(str(payload or ""))
+                        elif kind == "conclusion_delta":
+                            # 结论卡增量(与筑基侧 6c196a9e 同源):payload 即
+                            # 结构化字段事件 dict,前端渐进渲染结论卡
+                            sm.conclusion_delta(payload if isinstance(payload, dict) else {})
                         else:
                             sm.stage(payload, message or "")
                     except Exception:

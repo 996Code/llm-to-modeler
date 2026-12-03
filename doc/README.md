@@ -46,6 +46,7 @@
 | [agents/deploy-99-22.md](agents/deploy-99-22.md) | 历史部署存档：99.22 已停更，不用于日常操作 |
 | [agents/work-in-progress.md](agents/work-in-progress.md) | 在途工作快照（带日期，接手先核对） |
 | [agents/pitfalls.md](agents/pitfalls.md) | 惯发坑清单（踩过的别再踩） |
+| [agents/sync-from-mindatlas.md](agents/sync-from-mindatlas.md) | **源仓同步台账**：筑基AI→本仓智能问答同步的路径映射/惯例/历史台账/在途清单/不同步裁决留档 |
 
 ## 第四部分 · 专项设计
 

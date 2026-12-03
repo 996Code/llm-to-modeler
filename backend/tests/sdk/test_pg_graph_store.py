@@ -374,6 +374,70 @@ def test_find_entities_exact_prefix_contains_layers(store):
     assert {n["normalized"] for n in contains} == {"弹簧管式一般压力表"}
 
 
+def test_find_entities_reverse_containment_for_compound_terms(store):
+    """第 4 级·反向包含(与筑基侧 e21e88f7 同源):文件名式长复合串
+    内嵌实体名时命中。
+
+    0-2 级要求实体名装下种子(= / 前缀 / 包含),种子是「编号_名称」式
+    长串时三级恒 miss(线上实测:种子整串 33 字符,图谱里明明有内嵌的
+    对象实体,仍零命中走全文兜底)。反向包含按「种子包含实体名」补位,
+    双侧长度护栏:实体名 <4(秒表级短名)与种子 <6(短词)都不触发,
+    短词查询维持 0-2 级原语义。
+    """
+    kb = _scope()
+    store.upsert_batch(
+        kb, "doc",
+        [_ent("恒温水浴振荡器"), _ent("恒温水浴"), _ent("秒表")],
+        [])
+    # 正向回归:0-2 级语义不变(精确/包含)
+    assert [n["name"] for n in store.find_entities(kb, ["恒温水浴振荡器"])] == [
+        "恒温水浴振荡器"
+    ]
+    # 反向包含:长复合串种子 → 命中内嵌实体名(含被更长实体覆盖的短实体)
+    hits = [n["name"] for n in
+            store.find_entities(kb, ["编号_对象名_105-2023_恒温水浴振荡器校准规范"])]
+    assert "恒温水浴振荡器" in hits
+    assert "恒温水浴" in hits
+    assert "秒表" not in hits
+    # 护栏·实体名长度:短实体名不被长种子误含
+    assert store.find_entities(kb, ["秒表检定规程的内容是什么"]) == []
+    # 护栏·种子长度:短词不进入反向包含(恒温水浴锅 5 字 < 6)
+    assert store.find_entities(kb, ["恒温水浴锅"]) == []
+
+
+def test_search_entity_lexicon_bidirectional(store):
+    """实体词典召回(提示词动态化,与筑基侧同源):问题 × 实体名/别名
+    双向字面匹配。
+
+    与 find_entities 分工:本方法产出 LLM 候选(护栏宽松,实体名≥2),
+    长名优先(长度降序);别名内嵌也算(水浴摇床 ⊆ 问题串)。
+    """
+    kb = _scope()
+    store.upsert_batch(
+        kb, "doc",
+        [_ent("恒温水浴振荡器", typ="instrument", aliases=["水浴摇床"]),
+         _ent("秒表", typ="equipment")],
+        [])
+    # 双向·正向:长复合串内嵌实体名(文件名场景)
+    hits = store.search_entity_lexicon(kb, "编号_JJF_001-2020_恒温水浴振荡器校准规范讲什么")
+    names = [h["name"] for h in hits]
+    assert "恒温水浴振荡器" in names
+    assert "秒表" not in names  # 未被提及的实体不进候选
+    # 双向·反向:短词整串内嵌于实体名(口语单词"振荡器" ⊆ 恒温水浴振荡器)
+    hits2 = [h["name"] for h in store.search_entity_lexicon(kb, "振荡器")]
+    assert "恒温水浴振荡器" in hits2
+    # 别名内嵌:问题串含别名"水浴摇床"也召回本尊
+    hits3 = [h["name"] for h in store.search_entity_lexicon(kb, "水浴摇床坏了找谁修")]
+    assert "恒温水浴振荡器" in hits3
+    # 长名优先:长度降序
+    hits4 = store.search_entity_lexicon(kb, "恒温水浴振荡器校准规范讲什么恒温水浴")
+    lens = [len(h["normalized"]) for h in hits4]
+    assert lens == sorted(lens, reverse=True)
+    # 空 query 防御
+    assert store.search_entity_lexicon(kb, "") == []
+    assert store.search_entity_lexicon(kb, "  ") == []
+
+
 def test_subgraph_around_bfs_limits_and_no_dangling_edges(store):
     kb = _scope()
     store.upsert_batch(kb, "doc1",

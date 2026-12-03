@@ -509,3 +509,59 @@ describe('selectConversation switching', () => {
     expect(store.messages).toEqual([])
   })
 })
+
+describe('conclusion streaming (2026-12-03 强检结论卡打字机,与筑基侧 6c196a9e 同源)', () => {
+  it('merges conclusion_delta field events into streamingConclusion', async () => {
+    // 流中途快照两次(部分到达 → 全部到达),验证按 field 合并的语义;
+    // sendMessage 返回后 finally 已清空,故用闭包内 captured 断言
+    let captured: any = null
+    vi.mocked(api.chat).mockImplementationOnce(async (_text: string, _id: any, callbacks: any) => {
+      callbacks.onConclusionDelta?.({ field: 'decision', value: 'not_mandatory' })
+      callbacks.onConclusionDelta?.({ field: 'conclusion', delta: '竹木直尺' })
+      captured = JSON.parse(JSON.stringify(store.streamingConclusion))
+      callbacks.onConclusionDelta?.({ field: 'conclusion', delta: '不属于强制检定' })
+      callbacks.onConclusionDelta?.({ field: 'evidence_item', index: 0, item: { text: '目录未包含', chunk_refs: [1] } })
+      callbacks.onConclusionDelta?.({ field: 'suggestion', delta: '可自行校准' })
+      captured = JSON.parse(JSON.stringify(store.streamingConclusion))
+      callbacks.onResult?.({ artifactType: 'data', summary: '结论', data: { type: 'kg_search_result', pack: 'metrology_assistant', answer: { decision: 'not_mandatory', conclusion: '竹木直尺不属于强制检定', evidence: [{ text: '目录未包含', chunk_refs: [1] }], suggestion: '可自行校准' } } })
+    })
+    const store = useConversationStore()
+    await store.sendMessage('竹木直尺是强检器具么？')
+    expect(captured).toEqual({
+      decision: 'not_mandatory',
+      conclusion: '竹木直尺不属于强制检定',
+      evidence: [{ text: '目录未包含', chunk_refs: [1] }],
+      suggestion: '可自行校准',
+    })
+    // result 到达后流式缓冲清空(权威结论卡随 result 落 messages)
+    expect(store.streamingConclusion).toBeNull()
+  })
+
+  it('clears streamingConclusion on error and in finally', async () => {
+    vi.mocked(api.chat).mockImplementationOnce(async (_text: string, _id: any, callbacks: any) => {
+      callbacks.onConclusionDelta?.({ field: 'conclusion', delta: '部分' })
+      callbacks.onError?.('业务平台超时')
+    })
+    const store = useConversationStore()
+    await store.sendMessage('压力表')
+    expect(store.messages.some(m => m.kind === 'error-diag')).toBe(true)
+    expect(store.streamingConclusion).toBeNull()
+  })
+
+  it('discards conclusion deltas after switching conversations (isStale guard)', async () => {
+    let captured: any = null
+    vi.mocked(api.chat).mockImplementationOnce(async (_text: string, _id: any, callbacks: any) => {
+      callbacks.onConclusionDelta?.({ field: 'conclusion', delta: 'A 会话的结论' })
+      // 模拟中途切走会话
+      store.currentConversation = { id: 'conv-2', title: '' } as any
+      callbacks.onConclusionDelta?.({ field: 'conclusion', delta: '串扰增量' })
+      captured = store.streamingConclusion
+    })
+    const store = useConversationStore()
+    store.currentConversation = { id: 'conv-1', title: '' } as any
+    await store.sendMessage('问题')
+    expect(captured).toMatchObject({ conclusion: 'A 会话的结论' })
+    // 串扰增量未并入(切走后丢弃)
+    expect(captured?.conclusion).not.toContain('串扰')
+  })
+})

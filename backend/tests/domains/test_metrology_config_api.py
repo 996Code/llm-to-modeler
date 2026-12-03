@@ -191,8 +191,12 @@ def test_executor_uses_db_scenario_table(client, monkeypatch, legacy_demo_config
             self.llm_client = llm
             self.session_state = mem
             self.conv_id = "conv-cfg"
+            self.traces = []
         def emit(self, event, *args):
             pass
+        def trace(self, stage, title="", status="info", duration_ms=None, detail=None):
+            self.traces.append({"stage": stage, "title": title, "status": status,
+                                "duration_ms": duration_ms, "detail": detail})
 
     class FakeLLM:
         def __init__(self):

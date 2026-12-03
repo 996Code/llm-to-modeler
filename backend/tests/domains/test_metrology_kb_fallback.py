@@ -127,6 +127,32 @@ def test_fallback_answers_with_evidence(monkeypatch):
     assert store.get_flow(runtime.get_pack_db(), ctx.conv_id) is None
 
 
+def test_fallback_forwards_answer_delta_to_ctx_emit(monkeypatch):
+    """打字机增量接线(与筑基侧 9ad54365 同源,修复回归):兜底检索的
+    on_delta 回调经 ctx.emit('answer_delta', text) 进 SSE——此前兜底路
+    不传 on_delta,智能客服回答整段一次性随 result 刷出。"""
+    seen = {}
+
+    def multi(app, kbs, query, **kwargs):
+        seen['on_delta'] = kwargs.get('on_delta')
+        return multi_result()
+
+    tool, _ = setup_tool(monkeypatch, multi=multi)
+    ctx = context(LLM(extract={'scenario': 'other'}))
+    emitted: list = []
+    ctx.emit = lambda *a: emitted.append(a)
+    tool.execute(
+        {
+            'user_input': '送检要几个工作日',
+            'pack_params': {'knowledge_graph': {'user_roles': ['staff']}},
+        },
+        ctx,
+    )
+    assert callable(seen['on_delta']), '兜底路应向 answer_question_multi 传 on_delta'
+    seen['on_delta']('增量文本')
+    assert ('answer_delta', '增量文本') in emitted, 'on_delta 应经 ctx.emit(answer_delta) 转 SSE'
+
+
 def test_fallback_without_evidence_returns_guidance(monkeypatch):
     tool, table = setup_tool(
         monkeypatch, multi=lambda *a, **kw: {'sources': {'chunks': []}, 'answer': ''})
@@ -262,12 +288,40 @@ def test_stage_bridge_persists_per_stage_trace(monkeypatch):
     stages = [t['stage'] for t in ctx.traces]
     assert 'metrology.assistant.extract' in stages
     first = next(t for t in ctx.traces if t['stage'] == 'metrology.assistant.extract')
-    assert first['duration_ms'] >= 0 and first['detail'] == {'prev_stage': None}
+    # 壳明细带问题摘要(与筑基侧 9ad54365 同源):链路可读,不再只有 prev_stage
+    assert first['duration_ms'] >= 0
+    assert first['detail']['prev_stage'] is None
+    assert first['detail']['question'] == '压力表'
     if 'metrology.kb_search.intent' in stages:
         second = next(t for t in ctx.traces if t['stage'] == 'metrology.kb_search.intent')
         # 兜底路径先发 assistant.retrieve 再进检索(intent 的耗时归属它)
-        assert second['detail'] == {'prev_stage': 'assistant.retrieve'}
+        assert second['detail']['prev_stage'] == 'assistant.retrieve'
         assert second['duration_ms'] >= 0
+
+
+def test_stage_bridge_merges_retrieval_detail(monkeypatch):
+    """检索层 detail 并入链路明细(与筑基侧 9ad54365 同源):on_stage 三参
+    形式携带的真实数据(种子/命中/三元组数)原样进 trace detail,与
+    prev_stage 共存——管理端链路不再只有空壳。"""
+
+    def multi(app, kbs, query, **kwargs):
+        on_stage = kwargs.get('on_stage')
+        if on_stage:
+            on_stage(
+                'kb_search.assemble',
+                '整理三元组与文档片段…',
+                {'triples': 3, 'chunks': 5, 'seeds': ['恒温水浴振荡器(instrument)']},
+            )
+        return multi_result()
+
+    tool, _ = setup_tool(monkeypatch, multi=multi)
+    ctx = context(_StageLLM(select={'scenario': 'other'}))
+    tool.execute({'user_input': '压力表'}, ctx)
+    item = next(t for t in ctx.traces if t['stage'] == 'metrology.kb_search.assemble')
+    assert item['detail']['triples'] == 3
+    assert item['detail']['chunks'] == 5
+    assert item['detail']['seeds'] == ['恒温水浴振荡器(instrument)']
+    assert 'prev_stage' in item['detail']  # 归属标记与业务数据共存
 
 
 
@@ -364,7 +418,9 @@ def test_select_condenses_anaphoric_followup(monkeypatch):
     assert 'standalone' in select_prompt and '会话背景' in select_prompt
     assert '数字压力表' in select_prompt
     assert seen['query'] == '数字压力表的检测费用是多少', '兜底检索应使用改写句'
-    assert traced and traced[0][0] == 'metrology.rewrite'
+    # 分类结果节点(extract_result)先于 rewrite 节点(与筑基侧 9ad54365
+    # 同源),断言改为"rewrite 节点存在即可",不再要求它是第一个 trace
+    assert any(k == 'metrology.rewrite' for k, _ in traced)
     assert result.artifact['fallback'] is True
 
 

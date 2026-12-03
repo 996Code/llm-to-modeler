@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from typing import Optional
@@ -44,9 +45,17 @@ def _make_monotonic_stage(emit_fn, steps, ctx=None):
     order, shown = {s['key']: i for i, s in enumerate(steps)}, [0]
     last = [time.time()]
     prev = [None]
-    def on_stage(key, message):
-        index = order.get(key)
-        if index is not None and index >= shown[0]:
+    # 多库并行后 on_stage 会被 worker 线程并发调用(与筑基侧 9ad54365 同款
+    # 审查 P1):shown/last/prev/台账都是闭包内可变状态,无锁则
+    # check-then-set 竞态会让 stage 行倒跳、台账丢份——闸门整体串行化
+    # (锁内工作量微秒级)
+    _gate_lock = threading.Lock()
+
+    def on_stage(key, message, detail=None):
+        with _gate_lock:
+            index = order.get(key)
+            if index is None or index < shown[0]:
+                return
             shown[0] = index
             emit_fn(key, message)
             # 阶段切换落 trace+日志(2026-11-20 同步自筑基AI):stage 事件原本
@@ -55,14 +64,24 @@ def _make_monotonic_stage(emit_fn, steps, ctx=None):
             now = time.time()
             ms = int((now - last[0]) * 1000)
             last[0] = now
+            # 阶段耗时台账(与筑基侧 9ad54365 同源):engine 在 tool_execute
+            # 节点聚合成 phases 分解——大节点一眼看到时间去了哪
+            timings = getattr(ctx, "_phase_timings", None)
+            if timings is None:
+                timings = []
+                object.__setattr__(ctx, "_phase_timings", timings)
+            timings.append((key, ms))
             logger.info("[tool-stage] %s %s (%dms)", key, message, ms)
             trace = getattr(ctx, "trace", None) if ctx is not None else None
             if callable(trace):
                 try:
                     # duration_ms 语义=上一阶段至此的墙钟(阶段开始时打点),
-                    # detail.prev_stage 标明耗时归属,防管理端时间线误读
+                    # detail.prev_stage 标明耗时归属,防管理端时间线误读;
+                    # 2026-12-01 起检索层 detail(种子/命中/三元组数)原样
+                    # 并入——链路明细不再只有 prev_stage 空壳。
+                    trace_detail = {"prev_stage": prev[0], **(detail or {})}
                     trace(f"metrology.{key}", message, "ok", duration_ms=ms,
-                          detail={"prev_stage": prev[0]})
+                          detail=trace_detail)
                 except Exception:
                     pass
             prev[0] = key
@@ -375,6 +394,227 @@ def _conclude_call(llm, prompt, conv_id):
                          temperature=0.0, conv_id=conv_id, stage='assistant.conclude')
 
 
+class _ConclusionStreamSplitter:
+    """流式结论 JSON 的展示层增量提取器(与筑基侧 6c196a9e 同源,2026-12-03
+    结论卡打字机)。
+
+    只做"尽力而为"的字段级提取,喂前端渐进渲染;权威解析在流结束后走
+    _parse_json_from_text + _validate_conclusion(展示层尽力,数据层严格)。
+    提取不中(围栏/前导杂文本/字段次序变化)只影响展示快慢,不影响正确性。
+
+    事件契约(经 ctx.emit('conclusion_delta', event) 推前端):
+      {"field": "decision", "value": str}                    枚举完成,只发一次
+      {"field": "conclusion" | "suggestion", "delta": str}   文本增量(逃逸安全边界)
+      {"field": "evidence_item", "index": n, "item": {...}}  依据条目完成
+    """
+
+    def __init__(self):
+        self._buf = ""
+        self._decision_sent = False
+        # 已发出的解码后字符数(键→int):每次全量解码后只发新增后缀,
+        # 模型把同一字段拆任意多段输出都不会重发/漏发
+        self._text_emitted = {"conclusion": 0, "suggestion": 0}
+        self._evidence_count = 0
+        # evidence 数组内已扫描到的绝对偏移(增量推进,避免整段重扫)
+        self._ev_pos = 0
+
+    def feed(self, delta: str) -> list:
+        self._buf += delta or ""
+        return self._extract()
+
+    def _extract(self) -> list:
+        events = []
+        body = self._buf[self._buf.find("{"):] if "{" in self._buf else ""
+        if not body:
+            return events
+        decision = self._extract_decision(body)
+        if decision:
+            events.append(decision)
+        for key in ("conclusion", "suggestion"):
+            event = self._extract_text_field(body, key)
+            if event:
+                events.append(event)
+        events.extend(self._extract_evidence_items())
+        return events
+
+    @staticmethod
+    def _value_span(body: str, key: str):
+        """定位 `"key": "` 后字符串值的起点;未出现/未到值部分返回 None。"""
+        m = re.search(rf'"{key}"\s*:\s*"', body)
+        return m.end() if m else None
+
+    def _extract_decision(self, body: str):
+        if self._decision_sent:
+            return None
+        start = self._value_span(body, "decision")
+        if start is None:
+            return None
+        end = self._safe_string_end(body, start)
+        if end is None:
+            return None  # 字符串还没闭合
+        self._decision_sent = True
+        return {
+            "field": "decision",
+            "value": body[start:end].strip(),
+        }
+
+    def _extract_text_field(self, body: str, key: str):
+        start = self._value_span(body, key)
+        if start is None:
+            return None
+        end = self._safe_string_end(body, start)
+        if end is None:
+            return None
+        raw = body[start:end]
+        try:
+            # json.loads('"..."') 是唯一正确的增量反逃逸方式:正确处理
+            # \n/\"/\uXXXX,且拒绝悬空转义(unicode_escape 会把 UTF-8 中文解坏);
+            # strict=False 容忍纯文本降级流里字符串值内的裸控制字符
+            decoded = json.loads(f'"{raw}"', strict=False)
+        except ValueError:
+            return None
+        sent = self._text_emitted[key]
+        if len(decoded) <= sent:
+            return None
+        self._text_emitted[key] = len(decoded)
+        return {"field": key, "delta": decoded[sent:]}
+
+    @staticmethod
+    def _safe_string_end(body: str, start: int):
+        """从值起点扫描字符串字面量,返回闭合引号位置;未闭合返回 None。
+
+        逃逸安全:尾部悬空反斜杠或残缺 \\uXXXX 时返回 None(扣住不发),
+        等下一段 delta 补齐再解。"""
+        i = start
+        n = len(body)
+        while i < n:
+            ch = body[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    return None
+                nxt = body[i + 1]
+                if nxt == "u":
+                    if i + 5 >= n:
+                        return None  # \uXXXX 未收齐
+                    i += 6
+                else:
+                    i += 2
+            elif ch == '"':
+                return i
+            else:
+                i += 1
+        return None
+
+    def _extract_evidence_items(self) -> list:
+        events = []
+        idx = self._buf.find('"evidence"')
+        if idx < 0:
+            return events
+        bracket = self._buf.find("[", idx)
+        if bracket < 0:
+            return events
+        body = self._buf
+        n = len(body)
+        # 只推进到已完整解析的对象末尾;未完成对象保持 obj_start 重新进——
+        # 扫描游标若越过未闭合的 `{`,下轮 depth 从 0 起算就永远等不到
+        # 它的闭括号(跨 delta 对象会静默丢失)
+        pos = max(self._ev_pos, bracket + 1)
+        obj_start = None
+        depth = 0
+        in_str = False
+        escape = False
+        i = pos
+        while i < n:
+            ch = body[i]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                if depth == 0:
+                    obj_start = i
+                depth += 1
+            elif ch == "}":
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0 and obj_start is not None:
+                        candidate = body[obj_start:i + 1]
+                        try:
+                            item = json.loads(candidate)
+                        except ValueError:
+                            item = None
+                        if isinstance(item, dict):
+                            events.append(
+                                {
+                                    "field": "evidence_item",
+                                    "index": self._evidence_count,
+                                    "item": item,
+                                }
+                            )
+                            self._evidence_count += 1
+                        obj_start = None
+                        self._ev_pos = i + 1
+            elif depth == 0 and ch == "]" and obj_start is None:
+                # 数组闭合:后续没有更多条目
+                self._ev_pos = n
+                break
+            i += 1
+        return events
+
+
+def _conclude(llm, prompt, conv_id, emit=None):
+    """结论生成统一入口(与筑基侧 6c196a9e 同源):emit 缺省走同步
+    chat_json(管理端/无 ctx 路径零变化);有 emit 走流式打字机
+    (conclusion_delta 事件),流中断或最终解析失败自动回退同步路
+    ——展示层尽力,数据层严格。"""
+    if emit is None:
+        return _conclude_call(llm, prompt, conv_id)
+    try:
+        return _conclude_call_streaming(llm, prompt, conv_id, emit)
+    except Exception:  # noqa: BLE001
+        logger.warning("conclude 流式失败,回退同步 chat_json", exc_info=True)
+        return _conclude_call(llm, prompt, conv_id)
+
+
+def _conclude_call_streaming(llm, prompt, conv_id, emit):
+    """流式 conclude:chat_stream(json_object 模式)逐段喂 splitter,字段级
+    事件经 emit('conclusion_delta', ...) 推前端;结束后全量文本解析。"""
+    from llm.client import JSON_ONLY_SYSTEM
+
+    guided = [
+        {"role": "user", "content": prompt},
+        {"role": "system", "content": JSON_ONLY_SYSTEM},
+    ]
+    splitter = _ConclusionStreamSplitter()
+    parts: list = []
+    for delta in llm.chat_stream(
+        messages=guided,
+        temperature=0.0,
+        conv_id=conv_id,
+        stage="assistant.conclude",
+        response_format={"type": "json_object"},
+    ):
+        parts.append(delta)
+        for event in splitter.feed(delta):
+            emit("conclusion_delta", event)
+    text = "".join(parts)
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    # json_object 被网关去参降级成纯文本流时,可能有围栏/杂文本——
+    # 复用 client 的三级容错解析(真实 LLMClient 才有,FakeLLM 没有则直接抛)
+    parser = getattr(llm, "_parse_json_from_text", None)
+    if parser is None:
+        raise ValueError("conclude 流式输出不是合法 JSON")
+    return parser(text)
+
+
 # ── 结论生成(2026-11-20 自 legacy_demo 迁入,消除 tools↔legacy 循环委托) ──
 
 # ── 结论生成(2026-11-21 prompt 外置:文案在 pack prompts/ 目录,机制走
@@ -419,20 +659,24 @@ def _conclude_variants() -> dict:
 
 def compose_conclusion(llm, instrument: str, purpose: str,
                        chunks: list, conv_id: Optional[str],
-                       kind: str = "mandatory") -> dict:
+                       kind: str = "mandatory", emit=None) -> dict:
     """模型直接返回业务结果;结构或引用非法时上抛,不生成伪结论。
 
     kind 来自场景表 action.conclusion:mandatory(强检三态,默认,走
     conclude_mandatory.j2)/turnaround(检测耗时)/qualification(资质
     能力,走 conclude_variant.j2 + conclude_variants.yaml 变体)——
     同一 JSON 契约,decision 枚举随变体。
+
+    emit(与筑基侧 6c196a9e 同源,2026-12-03):工具的 ctx.emit 回调。
+    传入则结论走流式打字机(conclusion_delta 字段级事件),流失败回退
+    同步;缺省(管理端/测试)保持同步 chat_json 路径不变。
     """
     if kind == "mandatory":
         prompt = _prompt_loader().render(
             "metrology_assistant", "conclude_mandatory",
             instrument=instrument or "该器具", purpose=purpose,
             chunks=_linearize_chunks(chunks), chunk_count=len(chunks))
-        answer = _conclude_call(llm, prompt, conv_id)
+        answer = _conclude(llm, prompt, conv_id, emit)
         return _validate_conclusion(
             answer, chunks, ("mandatory", "not_mandatory", "uncertain"))
 
@@ -444,7 +688,7 @@ def compose_conclusion(llm, instrument: str, purpose: str,
         task=variant["task"], enum_desc=variant["enum_desc"],
         instrument=instrument, purpose=purpose,
         chunks=_linearize_chunks(chunks), chunk_count=len(chunks))
-    answer = _conclude_call(llm, prompt, conv_id)
+    answer = _conclude(llm, prompt, conv_id, emit)
     _validate_conclusion(answer, chunks, tuple(variant["enum"].split("|")))
     return answer
 
@@ -651,8 +895,13 @@ class MetrologyAssistantTool(CardsMixin, Tool):
         ctx.emit('pipeline_definition', {'tool': self.name, 'steps': _PIPELINE_STEPS})
         stage = _make_monotonic_stage(
             lambda k, m: ctx.emit('stage', k, m), _PIPELINE_STEPS, ctx=ctx)
-        stage('assistant.extract', '识别问题类型与关键条件…')
+        # 问题先读再发阶段(与筑基侧 9ad54365 同源):壳明细带问题摘要,链路可读
         user_input = (state.get('user_input') or '').strip()
+        stage(
+            'assistant.extract',
+            '识别问题类型与关键条件…',
+            {'question': user_input[:60] or None},
+        )
         answers = state.get('clarify_answers') or {}
         flow = self._load_flow(ctx)
         pending = flow.get('pendingQuestion') if flow else mem.get('pending') if mem else None
@@ -725,15 +974,44 @@ class MetrologyAssistantTool(CardsMixin, Tool):
                 # metrology 的场景问答与兜底均未接。短路层故障静默降级
                 # 常规链路(路由→场景→兜底)。
                 if user_input:
+                    # 细粒度节点(与筑基侧 9ad54365 同源):标注检查此前是
+                    # 隐藏段(嵌入多库+逐库语义查询),耗时混进"识别问题"
+                    # 阶段不可见——补一条独立 trace 打点
+                    _t_anno = time.time()
+                    shortcut = None
+                    _anno_kb_count = 0
                     try:
                         from domains.knowledge_graph import annotations as kg_annotations
                         from domains.knowledge_graph import runtime as kg_runtime
                         visible = [k for k in kg_runtime.get_kg_store(
                             self._app_state).list_kbs() if k.get('kind') != 'folder']
+                        _anno_kb_count = len(visible)
                         shortcut = kg_annotations.try_shortcut(
                             self._app_state, visible, user_input)
                     except Exception:  # noqa: BLE001
                         shortcut = None
+                    finally:
+                        try:
+                            ctx.trace(
+                                'metrology.assistant.annotate',
+                                '标注标准答案检查',
+                                'ok',
+                                duration_ms=int((time.time() - _t_anno) * 1000),
+                                detail={
+                                    'kbs': _anno_kb_count,
+                                    'hit': bool(shortcut),
+                                    **(
+                                        {
+                                            'matchType': shortcut['hit'].get('matchType')
+                                            or 'semantic'
+                                        }
+                                        if shortcut
+                                        else {}
+                                    ),
+                                },
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     if shortcut:
                         hit, hit_kb = shortcut['hit'], shortcut['kb']
                         match_type = hit.get('matchType') or 'semantic'
@@ -771,6 +1049,22 @@ class MetrologyAssistantTool(CardsMixin, Tool):
                 # (兜底检索/业务参数)全部使用改写后的干净问句。pop 摘出——
                 # 不能留在 extracted 里,否则经 merge_slots 泄漏进业务槽位
                 standalone = extracted.pop('standalone', None)
+                # 分类结果回填链路(与筑基侧 9ad54365 同源):extract 阶段的
+                # trace 在 LLM 之前打点(进度条需要即时反馈),明细只有
+                # prev_stage 空壳——结果出来后补一条带真实结论的 trace,
+                # 管理端链路可读。
+                _cap = table.get(scenario) or {}
+                ctx.trace(
+                    'metrology.assistant.extract_result',
+                    '问题类型与关键条件(结果)',
+                    'ok',
+                    detail={
+                        'scenario': scenario,
+                        'capability': _cap.get('label')
+                        or ('other=未命中能力,走知识库兜底' if scenario == 'other' else scenario),
+                        'standalone': (standalone or '').strip()[:80] or None,
+                    },
+                )
                 if isinstance(standalone, str) and standalone.strip():
                     standalone = standalone.strip()
                     ctx.trace('metrology.rewrite', '追问改写为独立问题', 'ok',
@@ -1060,10 +1354,19 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             answer = {'decision': 'uncertain', 'conclusion': '无法确定', 'evidence': [],
                       'suggestion': '请补充查询条件或联系业务窗口人工确认' if kind == 'answer' else
                                     '请确认器具名称是否准确,或联系业务窗口人工确认'}
-        elif kind == 'answer':
-            answer = compose_answer(ctx.llm_client, user_input, chunks, getattr(ctx, 'conv_id', None), plan['answer_prompt'])
         else:
-            answer = compose_conclusion(ctx.llm_client, instrument, purpose, chunks, getattr(ctx, 'conv_id', None), kind)
+            # 检索完成 → 结论生成:点亮末位进度步(与筑基侧 6c196a9e 同源,
+            # 此前 conclude 期间进度条停在"检索资料"上,3~7s 的 LLM 静默期
+            # 观感像卡死)
+            stage('assistant.answer', '正在生成业务结论…')
+            if kind == 'answer':
+                answer = compose_answer(ctx.llm_client, user_input, chunks, getattr(ctx, 'conv_id', None), plan['answer_prompt'])
+            else:
+                # 结论卡走流式打字机(conclusion_delta 字段级事件);
+                # 流失败在 _conclude 内部自动回退同步 chat_json
+                answer = compose_conclusion(
+                    ctx.llm_client, instrument, purpose, chunks,
+                    getattr(ctx, 'conv_id', None), kind, emit=ctx.emit)
         if not answer['evidence']:
             answer['evidence_gap'] = gap if not chunks else '资料不足以支撑'
         summary = _format_conclusion(answer, gap if not chunks else '资料不足以支撑')
@@ -1090,6 +1393,7 @@ class MetrologyAssistantTool(CardsMixin, Tool):
         无可用库/无证据落引导卡;引用校验由检索层保证(与 /search REST
         同一道红线)。
         """
+        _t_prep = time.time()  # 场景路由→目录/ACL 解析的耗时(retrieve 明细 prepMs)
         trusted = (state.get('pack_params') or {}).get('knowledge_graph') or {}
         doc_filter_raw = trusted.get('doc_filter')
         from domains.knowledge_graph import retrieval as kg_retrieval
@@ -1108,12 +1412,29 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             for k in kbs:
                 ids = store.filter_doc_ids_by_metadata(k['id'], doc_filter_raw)
                 doc_filter |= (ids if ids is not None else set())
-        stage('assistant.retrieve', f'检索知识库资料({len(kbs)} 个库)…')
+        stage(
+            'assistant.retrieve',
+            f'检索知识库资料({len(kbs)} 个库)…',
+            {
+                'kbs': [k.get('name') or '' for k in kbs],
+                # 场景路由+目录解析+ACL 过滤的耗时(与筑基侧 9ad54365 同源
+                # 细化:此前 extract_result→retrieve 之间有盲区不可见)
+                'prepMs': int((time.time() - _t_prep) * 1000),
+            },
+        )
+
+        # 回答增量(打字机,与筑基侧 9ad54365 同源):与 kb_search 工具同款
+        # 接线——kg.answer 流式 delta 经 ctx.emit('answer_delta') 转 SSE,
+        # 前端渐进渲染。此前兜底路只传 on_stage,智能客服回答整段一次性
+        # 随 result 刷出。
+        def _on_delta(text: str) -> None:
+            ctx.emit('answer_delta', text)
+
         try:
             result = kg_retrieval.answer_question_multi(
                 self._app_state, kbs, user_input,
                 conv_id=getattr(ctx, 'conv_id', None), doc_filter=doc_filter,
-                on_stage=stage)
+                on_stage=stage, on_delta=_on_delta)
         except Exception:  # noqa: BLE001
             logger.exception('知识库兜底检索失败')
             return ToolResult(error_for_llm='知识库检索失败,请稍后重试。')

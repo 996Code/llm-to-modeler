@@ -105,6 +105,80 @@ class TestAnswerQuestionMulti:
         retrieval.answer_question_multi(env.app_state, [kb_a, kb_b], "甲和乙在哪?")
         assert counter["n"] == 1, f"意图解析应只调 1 次,实际 {counter['n']}"
 
+    def test_single_kb_delegation_forwards_on_delta(self, two_kbs, env, monkeypatch):
+        """单库委托路透传 on_delta(与筑基侧 9ad54365 同源,修复回归:
+        此前委托丢参,单库用户回答整段一次性刷出)。"""
+        kb_a, _ = two_kbs
+        seen = {}
+
+        def fake_answer_llm(app_state, prompt, temperature, conv_id, on_delta=None):
+            seen["on_delta"] = on_delta
+            return "模拟回答"
+
+        monkeypatch.setattr(retrieval, "_answer_llm", fake_answer_llm)
+        sink: list = []
+        retrieval.answer_question_multi(env.app_state, [kb_a], "甲在哪?", on_delta=sink.append)
+        # bound method 不能用 is 比较(每次取属性都新建对象)——调用穿透验证
+        assert callable(seen["on_delta"]), "委托路应把 on_delta 传给 answer_question"
+        seen["on_delta"]("甲")
+        assert sink == ["甲"], "on_delta 应为透传的原回调(非包装)"
+
+    def test_multi_kb_forwards_on_delta(self, two_kbs, env, monkeypatch):
+        """多库主路透传 on_delta(与 kb_search 工具同款打字机链)。"""
+        kb_a, kb_b = two_kbs
+        seen = {}
+
+        def fake_answer_llm(app_state, prompt, temperature, conv_id, on_delta=None):
+            seen["on_delta"] = on_delta
+            return "模拟回答"
+
+        monkeypatch.setattr(retrieval, "_answer_llm", fake_answer_llm)
+        sink: list = []
+        retrieval.answer_question_multi(
+            env.app_state, [kb_a, kb_b], "甲和乙在哪?", on_delta=sink.append
+        )
+        assert callable(seen["on_delta"]), "多库主路应把 on_delta 传给 _answer_llm"
+        seen["on_delta"]("乙")
+        assert sink == ["乙"], "on_delta 应为透传的原回调(非包装)"
+
+    def test_entity_lexicon_injected_into_prompt(self, two_kbs, env, monkeypatch):
+        """实体词表动态注入(与筑基侧 9ad54365 同源):图谱词典召回的候选进
+        意图 prompt;无候选时词表节整节省略——建图怎么映射,查询就怎么
+        映射,零写死。"""
+        kb_a, kb_b = two_kbs
+        prompts: list = []
+        orig = env.llm.chat_json
+
+        def capture(messages=None, **kw):
+            # 全链多次 chat_json(意图/证据判定/补检改写),意图 prompt 断言
+            # 用"任一含词表节"口径,其余调用只作收集
+            prompts.append(messages[0]["content"])
+            return orig(messages, **kw)
+
+        monkeypatch.setattr(env.llm, "chat_json", capture)
+
+        # 无词典方法(旧桩):所有 prompt 均不含词表节,行为同前
+        retrieval.answer_question_multi(env.app_state, [kb_a, kb_b], "甲在哪?")
+        assert all("实体词表" not in p for p in prompts)
+
+        # 图挂上词典召回:候选注入词表节(跨库去重)
+        def lexicon(scope, query, limit=12):
+            return [
+                {"name": "甲", "normalized": "甲", "type": "person", "aliases": []},
+                {"name": "乙设备", "normalized": "乙设备", "type": "instrument", "aliases": ["乙机"]},
+            ]
+
+        for kb in (kb_a, kb_b):
+            monkeypatch.setattr(env.graph, "search_entity_lexicon", lexicon, raising=False)
+        prompts.clear()
+        retrieval.answer_question_multi(env.app_state, [kb_a, kb_b], "甲和乙设备在哪?")
+        intent_prompts = [p for p in prompts if "实体词表" in p]
+        assert intent_prompts, "意图 prompt 应包含实体词表节"
+        p = intent_prompts[0]
+        assert "甲(person)" in p
+        assert "乙设备(instrument)" in p
+        assert "又称:乙机" in p
+
     def test_chunks_merged_cross_kb_sorted(self, two_kbs, env):
         """chunks 跨库按相似度排序(乙库 0.95 > 甲库 0.88)且带 kbName 标注。"""
         kb_a, kb_b = two_kbs
@@ -386,7 +460,7 @@ class TestPipelineMonotonicStage:
     def test_regressed_stage_dropped(self):
         """跨库第二/三库与补检轮重发的回退 stage 不上屏(进度条不倒跳)。"""
         out = []
-        emit = make_monotonic_stage(lambda k, m: out.append(k))
+        emit = make_monotonic_stage(lambda k, m, d=None: out.append(k))
         emit("kb_search.graph", "库1")
         emit("kb_search.subgraph", "库1")
         emit("kb_search.vector", "库1")
@@ -402,7 +476,7 @@ class TestPipelineMonotonicStage:
     def test_unknown_stage_dropped(self):
         """不在步骤表的键不上屏(此前会让前端进度条整条清零)。"""
         out = []
-        emit = make_monotonic_stage(lambda k, m: out.append(k))
+        emit = make_monotonic_stage(lambda k, m, d=None: out.append(k))
         emit("kb_search.whatever", "未知键")
         emit("kb_search.intent", "已知键")
         assert out == ["kb_search.intent"]
@@ -410,7 +484,7 @@ class TestPipelineMonotonicStage:
     def test_fulltext_zero_hit_flow(self):
         """图谱零命中 → 全文兜底 → 向量:全程单调(万用表零命中场景)。"""
         out = []
-        emit = make_monotonic_stage(lambda k, m: out.append(k))
+        emit = make_monotonic_stage(lambda k, m, d=None: out.append(k))
         emit("kb_search.graph", "匹配")
         emit("kb_search.fulltext", "兜底")
         emit("kb_search.vector", "向量")
@@ -422,7 +496,7 @@ class TestPipelineMonotonicStage:
         llm.query_result = {"entities": ["甲", "乙"], "keywords": [], "hop": 1}
         env.app_state.llm_client = llm
         out = []
-        on_stage = make_monotonic_stage(lambda k, m: out.append(k))
+        on_stage = make_monotonic_stage(lambda k, m, d=None: out.append(k))
         kb_a, kb_b = two_kbs
         retrieval.answer_question_multi(env.app_state, [kb_a, kb_b], "甲和乙在哪?",
                                         on_stage=on_stage)

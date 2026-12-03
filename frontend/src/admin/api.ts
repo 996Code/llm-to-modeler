@@ -580,8 +580,8 @@ export interface KgDocument {
   importStatus: 'uploaded' | 'importing' | 'succeeded' | 'partial' | 'failed'
   chunkCount: number; entityCount: number; relationCount: number
   error: string; createdAt: string; updatedAt: string
-  /** D7 文档元数据(检索过滤维度;空对象=未打标) */
-  docMetadata?: Record<string, string | string[]>
+  /** D7 文档元数据(检索过滤维度;空对象=未打标);fullChunk=整块模式开关(2026-12-03) */
+  docMetadata?: Record<string, string | string[] | boolean>
 }
 export interface KgGraphNode {
   id: string; name: string; normalized?: string; type: string
@@ -816,6 +816,19 @@ export async function fetchKgUsage(kbId: string): Promise<{
 }
 export async function importKgDocument(kbId: string, docId: string, force = false): Promise<TaskItem> {
   const { data } = await kgApi.post(`/kbs/${kbId}/documents/${docId}/import`, { force })
+  return data
+}
+
+/** 单文件整块模式开关(与筑基侧 25925e04 同源,2026-12-03):
+ *  metadata.fullChunk 标记 + 强制重新解析。开启后短表格类文档(强检
+ *  目录整表等)按分段上限解析成单父块+单子块,检索原样整块返回(不回
+ *  带父窗);关闭恢复常规分段。默认关闭。 */
+export async function toggleKgDocumentFullChunk(
+  kbId: string,
+  docId: string,
+  enabled: boolean,
+): Promise<{ ok: boolean; docId: string; fullChunk: boolean }> {
+  const { data } = await kgApi.post(`/kbs/${kbId}/documents/${docId}/full-chunk`, { enabled })
   return data
 }
 

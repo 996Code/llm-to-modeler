@@ -286,8 +286,8 @@ class TestFulltextFallback:
         assert out["diagnostics"]["vectorDegraded"] is True
         assert out["chunks"] and out["chunks"][0]["source"] == "fulltext"
 
-    def test_seeds_present_skips_fallback(self, env, monkeypatch):
-        """图谱有命中:不触发兜底(第三路只在零命中时补位)。"""
+    def _seeds_hit_graph(self, env, monkeypatch):
+        """公共装配(与筑基侧 9ad54365 同源):意图/图均命中(种子=甲),子图为空。"""
         monkeypatch.setattr(retrieval, "parse_query_intent",
                             lambda *a, **k: {"entities": ["甲"], "keywords": [],
                                              "hop": 1})
@@ -297,8 +297,37 @@ class TestFulltextFallback:
                                  "type": "person", "description": "", "aliases": []}])
         monkeypatch.setattr(env.graph, "subgraph_around",
                             lambda *a, **k: {"nodes": [], "edges": []})
-        kb = dict(env.kb, vectorEnabled=False)
+
+    def test_seeds_present_vector_has_chunks_skips_fallback(self, env, monkeypatch):
+        """图谱有命中且向量有片段:不触发兜底(第三路只在缺片段时补位)。"""
+        self._seeds_hit_graph(env, monkeypatch)
+        chunk_id = env.store.list_chunks(env.doc["id"])[0]["id"]
+        env.vector_hits.append(
+            {
+                "chunkId": f"{chunk_id}#0",
+                "docId": env.doc["id"],
+                "seq": 0,
+                "text": CORPUS[0],
+                "score": 0.9,
+            }
+        )
+        kb = dict(env.kb, vectorEnabled=True)
         out = retrieval.hybrid_retrieve(env.app_state, kb, "甲在哪")
         assert out["seeds"], "前置:图谱路确有命中"
+        assert out["chunks"], "前置:向量路有片段"
         assert not [c for c in env.obs_calls
                     if c["request_data"].get("stage") == "kg.fulltext_fallback"]
+
+    def test_seeds_present_no_chunks_rescues_fulltext(self, env, monkeypatch):
+        """图谱命中但向量未启用/零片段(与筑基侧 9ad54365 同源):兜底仍要
+        捞原文——反向包含第 4 级匹配上线后,"种子命中、向量未开"的库会
+        常态化,不能只剩三元组没正文(救援路与零命中路共用开关与日志)。"""
+        self._seeds_hit_graph(env, monkeypatch)
+        kb = dict(env.kb, vectorEnabled=False)
+        out = retrieval.hybrid_retrieve(env.app_state, kb, "合同纠纷怎么处理")
+        assert out["seeds"], "前置:图谱路确有命中"
+        assert out["chunks"], "救援路应召回全文片段"
+        assert all(c.get("source") == "fulltext" for c in out["chunks"])
+        ft = [c for c in env.obs_calls if c["request_data"].get("stage") == "kg.fulltext_fallback"]
+        assert len(ft) == 1, "救援路兜底应恰好触发一次(零命中路未触发)"
+        assert any("合同纠纷" in (c.get("text") or "") for c in out["chunks"])

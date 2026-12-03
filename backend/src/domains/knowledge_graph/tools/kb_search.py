@@ -15,6 +15,7 @@
   子图结构完整返回(图谱可视化页同构);跨库时附 kbs 列表。
 """
 import logging
+import time
 from typing import Any, Optional
 
 from sdk.tool import Tool, ToolContext, ToolResult
@@ -46,7 +47,7 @@ _PIPELINE_STEPS = [
 ]
 
 
-def make_monotonic_stage(emit_fn):
+def make_monotonic_stage(emit_fn, ctx=None):
     """把 stage 上屏事件钳成"单行道":按 _PIPELINE_STEPS 顺序单调推进。
 
     跨库检索逐库循环、证据补检轮会重发 graph→subgraph→vector→intent 等
@@ -55,16 +56,44 @@ def make_monotonic_stage(emit_fn):
     未知键不上屏——进度语义归工具层管,检索层保持如实打点。
 
     emit_fn: 实际推送函数 (key, message)。
+    ctx: 可选 ToolContext——传入时每个上屏阶段补一条 kind=trace 事件
+    (与 metrology_assistant 闸门同款,与筑基侧 dfe0e9d3 同源),detail
+    携带检索层真实数据(种子词/命中实体/三元组数),管理端链路视图
+    不再只有空壳。
     """
     order = {s["key"]: i for i, s in enumerate(_PIPELINE_STEPS)}
     shown = [0]
+    last = [time.time()]
+    # 多库并行后 worker 线程并发调用本闸门(2026-12-01 审查 P1 同款):
+    # shown/last 无锁竞态会让进度行乱序——整体串行化(锁内微秒级)
+    import threading as _threading
 
-    def _on_stage(key: str, message: str) -> None:
+    _gate_lock = _threading.Lock()
+
+    def _on_stage(key: str, message: str, detail: Optional[dict] = None) -> None:
+        with _gate_lock:
+            _on_stage_locked(key, message, detail)
+
+    def _on_stage_locked(key: str, message: str, detail: Optional[dict] = None) -> None:
         idx = order.get(key)
         if idx is None or idx < shown[0]:
             return
         shown[0] = idx
         emit_fn(key, message)
+        trace = getattr(ctx, "trace", None) if ctx is not None else None
+        if callable(trace):
+            try:
+                now = time.time()
+                trace(
+                    key,
+                    message,
+                    "ok",
+                    duration_ms=int((now - last[0]) * 1000),
+                    detail=dict(detail or {}),
+                )
+                last[0] = now
+            except Exception:  # noqa: BLE001
+                pass  # 追踪写入失败不影响主流程(fail-open 同律)
 
     return _on_stage
 
@@ -130,7 +159,7 @@ class KbSearchTool(Tool):
         # 注意 message 必须位置传参:nodes.py 的 emit 按位置参数个数分发,
         # kwargs 里的 message 会被丢弃(表单工具同款约定)
         _emit_stage = make_monotonic_stage(
-            lambda key, message: ctx.emit("stage", key, message))
+            lambda key, message: ctx.emit("stage", key, message), ctx=ctx)
         _emit_stage("kb_search.resolve", "正在解析问题与选定知识库…")
 
         # ── 知识库解析 ──
@@ -272,20 +301,25 @@ class KbSearchTool(Tool):
         # on_stage 把 retrieval 内部各阶段(意图/图谱/子图/全文兜底/向量/
         # 补检/组装/回答)经单调闸门转成 SSE stage 事件——检索层如实打点,
         # 上屏口径(进度条单行道)由这里的闸门保证
-        def _on_stage(key: str, message: str) -> None:
-            _emit_stage(key, message)
+        def _on_stage(key: str, message: str, detail: Optional[dict] = None) -> None:
+            _emit_stage(key, message, detail)
+
+        # 回答增量(打字机):kg.answer 流式 delta → SSE answer_delta 事件,
+        # 前端渐进渲染,最终 result 事件带完整答案整体替换
+        def _on_delta(text: str) -> None:
+            ctx.emit("answer_delta", text)
 
         try:
             if kb is not None:
                 ctx.trace("kb_search.retrieve", f"检索 {kb['name']}", "info")
                 result = retrieval.answer_question(
                     self._app_state, kb, query, conv_id=ctx.conv_id,
-                    on_stage=_on_stage, doc_filter=doc_filter)
+                    on_stage=_on_stage, on_delta=_on_delta, doc_filter=doc_filter)
             else:
                 ctx.trace("kb_search.retrieve", f"跨库检索 {len(kbs)} 个知识库", "info")
                 result = retrieval.answer_question_multi(
                     self._app_state, kbs, query, conv_id=ctx.conv_id,
-                    on_stage=_on_stage, doc_filter=doc_filter)
+                    on_stage=_on_stage, on_delta=_on_delta, doc_filter=doc_filter)
         except Exception as e:
             logger.exception("kb_search 检索失败")
             return ToolResult(error_for_llm=f"知识库检索失败: {e}")

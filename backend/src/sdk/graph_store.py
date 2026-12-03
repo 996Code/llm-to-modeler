@@ -65,6 +65,8 @@ class GraphStore(Protocol):
     def expand_node(self, scope: str, node_id: str,
                     limit_nodes: int = 40, limit_edges: int = 80) -> Dict[str, Any]: ...
     def find_entities(self, scope: str, terms: List[str], limit: int = 20) -> List[Dict]: ...
+
+    def search_entity_lexicon(self, scope: str, query: str, limit: int = 12) -> List[Dict]: ...
     def subgraph_around(self, scope: str, seed_names: List[str], hops: int = 2,
                         max_nodes: int = 80, max_edges: int = 150) -> Dict[str, Any]: ...
     def close(self) -> None: ...
@@ -100,6 +102,13 @@ def normalize_name(name: str) -> str:
         else:
             out.append(ch)
     return "".join(out).lower()
+
+
+#: find_entities 第 4 级(反向包含)护栏:实体名归一后最短长度(挡
+#: "秒表"级短名被长种子误含)与触发种子最短长度(短词不走反向包含)。
+#: 与筑基侧 e21e88f7 同源。
+_REVERSE_MIN_ENTITY_LEN = 4
+_REVERSE_MIN_TERM_LEN = 6
 
 
 def entity_node_id(scope: str, normalized_name: str) -> str:
@@ -971,7 +980,72 @@ class PgGraphStore:
                     (scope, normalized[0], normalized[0], limit)).fetchall()] \
                     if len(normalized) == 1 else self._contains_all_terms(
                         conn, scope, normalized, limit, _COLS)
+            if not rows:
+                # 第 4 级·反向包含兜底(仅 0-3 级全空才进入,与筑基侧
+                # e21e88f7 同源):种子是文件名式长串(编号_名称)或带修饰的
+                # 长实体时,实体名永远装不下整串种子——改为种子包含实体名。
+                # 双侧长度护栏:实体名≥_REVERSE_MIN_ENTITY_LEN 挡"秒表"级
+                # 短名被长串误含;种子≥_REVERSE_MIN_TERM_LEN 使短词查询
+                # 维持 0-3 级原语义,不进入反向包含。
+                rows = self._reverse_contain_terms(
+                    conn, scope, normalized, limit, _COLS)
         return [self._node_dict(r) for r in rows]
+
+    @staticmethod
+    def _reverse_contain_terms(conn, scope: str, terms: List[str],
+                               limit: int, cols: str) -> List[Dict[str, Any]]:
+        """第 4 级·反向包含:种子串包含实体名(逐词去重合并)。
+
+        短于 _REVERSE_MIN_TERM_LEN 的词跳过(护栏见 find_entities 注释);
+        本仓 aliases 是 TEXT[] 原生数组,lower(a) 内联即可(源仓 jsonb
+        需 btrim(a.value) 原始形态规避占位符翻倍——此处无此约束)。
+        """
+        out: Dict[str, Dict[str, Any]] = {}
+        for t in terms:
+            if len(t) < _REVERSE_MIN_TERM_LEN:
+                continue
+            for r in conn.execute(
+                f"SELECT {cols} FROM graph_nodes WHERE scope = ? AND ("
+                "strpos(?, normalized_name) > 0"
+                f" AND length(normalized_name) >= {_REVERSE_MIN_ENTITY_LEN}"
+                " OR EXISTS (SELECT 1 FROM unnest(aliases) AS t(a) "
+                "WHERE strpos(?, lower(a)) > 0"
+                f" AND length(a) >= {_REVERSE_MIN_ENTITY_LEN})) "
+                "ORDER BY normalized_name LIMIT ?",
+                (scope, t, t, limit)).fetchall():
+                out.setdefault(r["normalized_name"], dict(r))
+                if len(out) >= limit:
+                    return list(out.values())
+        return list(out.values())
+
+    def search_entity_lexicon(self, scope: str, query: str,
+                              limit: int = 12) -> List[Dict[str, Any]]:
+        """实体词典召回(提示词动态化,与筑基侧 2026-12-01 同源):问题串 ×
+        图实体名/别名双向字面匹配,产出「实体词表(候选)」注入意图解析
+        提示词——与建图侧同源(图谱数据即配置),机构换库换图词表自动跟随,零写死。
+
+        与 find_entities 的差异:护栏宽松(实体名≥2 即可、无种子长度门)
+        ——本方法只是给 LLM 的候选,后续有 LLM 裁决;按名字长度降序
+        (长名=更具体优先)。find_entities 是种子→图的硬匹配,护栏严格。
+        """
+        self._check_scope(scope)
+        q = normalize_name(query)
+        if not q or limit <= 0:
+            return []
+        _COLS = ("id, normalized_name, name, type, description, aliases, "
+                 "source_docs, type_status, updated_at")
+        with self._db.connect() as conn:
+            # 双向:实体名 ⊆ 问题(文件名长串内嵌实体) ∪ 问题 ⊆ 实体名
+            # (口语短词命中长实体名)。护栏:实体名≥2 挡单字符噪音。
+            rows = [dict(r) for r in conn.execute(
+                f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
+                "strpos(?, normalized_name) > 0 AND length(normalized_name) >= 2"
+                " OR strpos(normalized_name, ?) > 0"
+                " OR EXISTS (SELECT 1 FROM unnest(aliases) AS t(a) "
+                "WHERE strpos(?, lower(a)) > 0)"
+                ") ORDER BY length(normalized_name) DESC, normalized_name LIMIT ?",
+                (scope, q, q, q, limit)).fetchall()]
+            return [self._node_dict(r) for r in rows]
 
     @staticmethod
     def _contains_all_terms(conn, scope: str, terms: List[str],

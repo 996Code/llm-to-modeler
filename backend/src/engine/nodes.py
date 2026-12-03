@@ -73,7 +73,7 @@ def set_realtime_emitter(fn):
 def dispatch_emit(sse_events: list, *args, **kwargs) -> None:
     """工具进度事件的分发核心（execute_tool 的 emit 闭包委托到这里）。
 
-    契约:全项目仅两种事件,按第一参数的类型标签分发——不按参数个数
+    契约:项目内四种事件,按第一参数的类型标签分发——不按参数个数
     猜语义。工具侧两种传参风格并存(表单系位置参数 / KG 系 message=
     关键字),分发对两种风格等价:
 
@@ -81,6 +81,8 @@ def dispatch_emit(sse_events: list, *args, **kwargs) -> None:
         emit("stage", stage_name, message=...)
         emit("stage", stage_name)               message 默认空串
         emit("pipeline_definition", payload)    管线定义 {tool, steps}
+        emit("answer_delta", text)              回答增量(打字机,2026-11-28)
+        emit("conclusion_delta", payload)       结论卡增量(打字机,2026-12-03)
 
     通道:线程绑定了实时 emitter → 直推 StreamManager(前端即时看到);
     否则入 sse_events 列表(节点结束时 flush)。
@@ -100,6 +102,28 @@ def dispatch_emit(sse_events: list, *args, **kwargs) -> None:
             rt("pipeline_definition", payload, None)
         else:
             sse_events.append({"type": "pipeline_definition", "data": payload})
+        return
+
+    if kind == "answer_delta":
+        # 回答增量(打字机):payload=文本增量。result 事件仍是权威数据,
+        # 前端渲染以 result 为准
+        text = str(args[1]) if len(args) > 1 else str(kwargs.get("text", ""))
+        if rt is not None:
+            rt("answer_delta", text, None)
+        else:
+            sse_events.append({"type": "answer_delta", "data": {"delta": text}})
+        return
+
+    if kind == "conclusion_delta":
+        # 结论卡增量(与筑基侧 6c196a9e 同源,2026-12-03 强检结论流式):
+        # payload=结构化字段事件 dict(decision/conclusion/evidence_item/
+        # suggestion),与 answer_delta 同款契约——展示层尽力,最终 result
+        # 仍是权威数据
+        payload = args[1] if len(args) > 1 else (kwargs.get("data") or {})
+        if rt is not None:
+            rt("conclusion_delta", payload, None)
+        else:
+            sse_events.append({"type": "conclusion_delta", "data": payload})
         return
 
     if kind == "stage":
@@ -634,6 +658,22 @@ def execute_tool_node(state: GraphState) -> dict:
             _trace_detail["artifactType"] = result.artifact_type
     else:
         _trace_detail["error"] = (result.error_for_llm or "")[:200]
+    # 阶段分解(与筑基侧 dfe0e9d3 同源):工具桥接器(ctx._phase_timings)
+    # 累计的各阶段墙钟按 key 聚合求和,大节点一眼看到"时间去哪了"——
+    # 同 key 多次发射(如逐库 fulltext)求和;缺前缀展示,phaseMs 总和
+    # ≈工具墙钟
+    _phase_timings = getattr(ctx, "_phase_timings", None)
+    if _phase_timings:
+        _agg: Dict[str, int] = {}
+        for _pk, _pms in _phase_timings:
+            _agg[_pk.split(".", 1)[-1]] = _agg.get(_pk.split(".", 1)[-1], 0) + int(_pms)
+        _trace_detail["phases"] = " · ".join(f"{k} {v / 1000:.1f}s" for k, v in _agg.items())
+        # 尾段:answer 流式生成发生在最后一次阶段切换之后,台账天然不覆盖
+        # ——总墙钟减台账和即尾段(流式+收尾),超过 0.5s 才标
+        _total_ms = int((time.time() - _tool_start) * 1000)
+        _tail_ms = _total_ms - sum(_agg.values())
+        if _tail_ms > 500:
+            _trace_detail["phases"] += f" · 尾段(流式回答等) {_tail_ms / 1000:.1f}s"
     _append_trace(state, {
         "stage": "tool_execute",
         "title": f"执行工具 {tool_name}",

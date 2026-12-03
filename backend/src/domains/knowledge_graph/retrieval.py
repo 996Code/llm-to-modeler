@@ -25,6 +25,7 @@ top 分数)、耗时全量留痕——检索质量与召回水位在调用日志
 """
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -237,18 +238,62 @@ def _log_retrieval_call(app_state, call_type: str, endpoint: str,
 
 # ── 检索意图解析 ─────────────────────────────────────────────
 
+def _entity_lexicon_candidates(app_state, kbs: List[Dict], query: str) -> List[Dict]:
+    """实体词典召回(纯 SQL 零模型调用,与筑基侧 9ad54365 同源):逐库查图谱
+    name+aliases 双向字面匹配,合并去重截断——给意图解析提示词当
+    「实体词表(候选)」。图存储未实现该方法(旧桩/测试假图)时静默
+    返回空,行为同前。"""
+    graph = runtime.get_graph(app_state)
+    fn = getattr(graph, "search_entity_lexicon", None)
+    if not callable(fn):
+        return []
+    out: List[Dict] = []
+    seen: set = set()
+    for kb in kbs:
+        try:
+            for c in fn(kb["id"], query, limit=12):
+                key = str(c.get("normalized") or c.get("name") or "")
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                out.append(
+                    {
+                        "name": str(c.get("name") or ""),
+                        "type": str(c.get("type") or ""),
+                        "aliases": [str(a) for a in (c.get("aliases") or [])][:4],
+                    }
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"实体词典召回失败(库 {kb.get('name')},降级跳过): {e}")
+    return out[:30]
+
+
 def parse_query_intent(app_state, query: str, relation_types: List[Dict],
-                       conv_id: Optional[str] = None) -> Dict[str, Any]:
-    """query → {entities, keywords, relation_types, hop}。
+                       conv_id: Optional[str] = None,
+                       kb_scopes: Optional[List[str]] = None,
+                       entity_candidates: Optional[List[Dict]] = None) -> Dict[str, Any]:
+    """query → {entities, keywords, relation_types, hop, out_of_scope}。
 
     LLM 失败直接抛异常(不降级):降级出的"整句关键词找种子"在真图上
     基本零命中,给用户的是假可用——宁可让 /search 502/对话工具报错
     使用户感知,也不静默劣化(导入任务链路不经过此处,不受影响)。
+
+    out_of_scope(与筑基侧 0ddddaef 同源):库收录范围声明(kb_scopes 非空,
+    来自库 description)进 query prompt,问题主题明显落在所有声明之外时
+    True——回答层据此在检索前干净拒答(零检索,拒答 16s→~5s)。判定保守:
+    prompt 明示拿不准恒 False;无声明恒 False(无声明=行为同前)。
+
+    entity_candidates(与筑基侧 9ad54365 同源,提示词动态化):图谱实体
+    词典召回的候选(与关系词表同款模式注入)——entities 优先按词表写法
+    输出,建图怎么映射查询就怎么映射,机构换库换图词表自动跟随。空=整节
+    省略,行为同前。
     """
     llm = app_state.llm_client
     prompt = _prompt_loader().render(
         "knowledge_graph", "query",
         query=query, relation_types=relation_types or [],
+        kb_scopes=[str(s).strip() for s in (kb_scopes or []) if str(s).strip()],
+        entity_candidates=entity_candidates or [],
     )
     data = llm.chat_json([{"role": "user", "content": prompt}],
                          temperature=0.0, conv_id=conv_id, stage="kg.query")
@@ -256,7 +301,9 @@ def parse_query_intent(app_state, query: str, relation_types: List[Dict],
     keywords = [str(k).strip() for k in (data.get("keywords") or []) if str(k).strip()][:8]
     hop = data.get("hop")
     hop = int(hop) if isinstance(hop, (int, str)) and str(hop).isdigit() else 1
-    return {"entities": entities, "keywords": keywords, "hop": max(1, min(hop, 3))}
+    out_of_scope = bool(kb_scopes) and data.get("out_of_scope") is True
+    return {"entities": entities, "keywords": keywords, "hop": max(1, min(hop, 3)),
+            "out_of_scope": out_of_scope}
 
 
 # ── 两路检索 ─────────────────────────────────────────────────
@@ -279,10 +326,14 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
     None 不过滤;空集零召回。实体属性跨文档合并,无法证明范围时
     省略图谱路(含种子与诊断),不把库级内容带入受限文档范围。
     """
-    def _stage(key: str, message: str) -> None:
+    def _stage(key: str, message: str, detail: Optional[Dict] = None) -> None:
         if on_stage is not None:
             try:
-                on_stage(key, message)
+                # detail 非空才走 3 参(兼容既有 2 参 on_stage 实现)
+                if detail is not None:
+                    on_stage(key, message, detail)
+                else:
+                    on_stage(key, message)
             except Exception:
                 pass
 
@@ -290,9 +341,14 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
     graph = runtime.get_graph(app_state) if doc_filter is None else None
     schema = kb.get("schema") or {}
     if intent is None:
-        _stage("kb_search.intent", "解析检索意图(实体/关键词/跳数)…")
+        _stage(
+            "kb_search.intent",
+            "解析检索意图(实体/关键词/跳数)…",
+            {"kb": kb.get("name") or ""},
+        )
         intent = parse_query_intent(
-            app_state, query, schema.get("relation_types") or [], conv_id=conv_id)
+            app_state, query, schema.get("relation_types") or [], conv_id=conv_id
+        )
 
     # 图谱路:实体/关键词找种子 → BFS 子图(两步各记一条 call_log:
     # 种子匹配的命中数/精确率,子图的召回量与截断水位)
@@ -309,8 +365,11 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
         diagnostics["graphOmitted"] = "document_scope"
         _stage("kb_search.graph", "文档范围已限定,省略无法证明文档归属的图谱召回")
     if terms and doc_filter is None:
-        _stage("kb_search.graph",
-               f"库「{kb.get('name')}」图谱实体匹配({len(terms)} 个种子词)…")
+        _stage(
+            "kb_search.graph",
+            f"库「{kb.get('name')}」图谱实体匹配({len(terms)} 个种子词)…",
+            {"terms": terms, "kb": kb.get("name") or ""},
+        )
         _t0 = time.monotonic()
         _err = None
         try:
@@ -329,9 +388,20 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
             for t in terms:
                 _nt = _norm(t)
                 _hit = _norm_hits.get(_nt)
-                if _hit is None:  # 包含匹配兜底:找 normalized 包含该词的种子
-                    _hit = next((s for s in seeds
-                                 if _nt in _norm(str(s.get("normalized") or ""))), None)
+                if _hit is None:
+                    # 包含匹配兜底(双向,与筑基侧 9ad54365 同源):词含实体名
+                    # (第 4 级反向包含命中)或实体名含词——两种形态都要能在
+                    # termDetail 里对上号,否则反向命中会被记成 matched=null
+                    # 的假阴性。
+                    _hit = next(
+                        (
+                            s
+                            for s in seeds
+                            if _nt in _norm(str(s.get("normalized") or ""))
+                            or _norm(str(s.get("normalized") or "")) in _nt
+                        ),
+                        None,
+                    )
                 _term_detail.append({
                     "term": t,
                     "matched": _hit.get("name") if _hit else None,
@@ -348,7 +418,15 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                 duration_ms=int((time.monotonic() - _t0) * 1000),
                 error=_err, conv_id=conv_id)
     if seeds:
-        _stage("kb_search.subgraph", f"扩展关联子图({len(seeds)} 个种子,BFS 邻域)…")
+        _stage(
+            "kb_search.subgraph",
+            f"扩展关联子图({len(seeds)} 个种子,BFS 邻域)…",
+            {
+                "seeds": [f"{s.get('name')}({s.get('type') or '?'})" for s in seeds[:10]],
+                "hops": int(intent["hop"]),
+                "kb": kb.get("name") or "",
+            },
+        )
         _t0 = time.monotonic()
         _err = None
         _hops = int(intent["hop"])
@@ -439,8 +517,11 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
         if 0 < len(scope_docs) <= _DOC_SCOPE_MAX_DOCS:
             auto_doc_scope = scope_docs
             diagnostics["docScopeFromEntity"] = sorted(auto_doc_scope)
-            _stage("kb_search.vector",
-                   f"命中文档实体,检索收敛到 {len(auto_doc_scope)} 份指定文档…")
+            _stage(
+                "kb_search.vector",
+                f"命中文档实体,检索收敛到 {len(auto_doc_scope)} 份指定文档…",
+                {"kb": kb.get("name") or "", "docScope": len(auto_doc_scope)},
+            )
     effective_filter = doc_filter if doc_filter is not None else auto_doc_scope
     # 设计取舍(留痕):自动收敛只过滤片段路(向量/全文),不过滤 BFS 子图
     # ——实体关系归属无法按文档证明(实体属性跨文档合并),过滤会连
@@ -448,20 +529,22 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
 
     chunks: List[Dict[str, Any]] = []
     fulltext_hits: List[Dict[str, Any]] = []
-    if not seeds and _cfg(app_state, "fulltext_fallback_enabled", True):
-        _stage("kb_search.fulltext", "图谱零命中,全文检索文档片段兜底…")
+
+    def _run_fulltext(message: str, reason: str) -> List[Dict[str, Any]]:
+        """全文兜底单次执行(图谱零命中路/片段空手救援路共用同一实现,
+        与筑基侧 9ad54365 同源)。"""
+        _stage("kb_search.fulltext", message, {"kb": kb.get("name") or "", "reason": reason})
+        hits: List[Dict[str, Any]] = []
         _t0 = time.monotonic()
         _err = None
         try:
             _doc_names = {d["id"]: d["filename"]
                           for d in store.list_documents(kb["id"])}
-            fulltext_hits = store.search_chunks_fulltext(kb["id"], query, limit=10)
+            hits = store.search_chunks_fulltext(kb["id"], query, limit=10)
             if effective_filter is not None:
-                fulltext_hits = [h for h in fulltext_hits
-                                 if h.get("docId") in effective_filter]
-            for h in fulltext_hits:
+                hits = [h for h in hits if h.get("docId") in effective_filter]
+            for h in hits:
                 h["docName"] = _doc_names.get(h.get("docId") or "", "")
-            chunks.extend(fulltext_hits)
         except Exception as e:
             _err = str(e)
             # 兜底失败不拖垮检索:降级为"图谱零命中"原语义(LLM 答未找到)
@@ -471,20 +554,20 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                 app_state, CT_FULLTEXT, "pg:search_chunks_fulltext",
                 request_data={"stage": "kg.fulltext_fallback", "kbId": kb["id"],
                               "kb": kb.get("name"), "query": query[:500],
-                              "limit": 10},
+                              "limit": 10, "reason": reason},
                 response_data={
-                    "hits": len(fulltext_hits),
+                    "hits": len(hits),
                     "results": [
                         {"doc": h.get("docName") or h.get("docId") or "(未知文档)",
                          "seq": h.get("seq"),
                          "score": round(float(h.get("score") or 0.0), 4),
                          "text": (h.get("text") or "").strip()[:400]}
-                        for h in fulltext_hits
+                        for h in hits
                     ],
                 },
                 duration_ms=int((time.monotonic() - _t0) * 1000),
                 error=_err, conv_id=conv_id)
-    diagnostics["fulltextHits"] = len(fulltext_hits)
+        return hits
 
     # 向量路只使用与当前编码器同模型的集合,不能等再次导入才保护。
     vector_enabled = bool(kb.get("vectorEnabled"))
@@ -497,8 +580,23 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
             request_data={"stage": "kg.vector_search", "kbId": kb["id"],
                           "degraded": True}, response_data={"hits": 0, "degraded": True},
             duration_ms=0, error="向量模型不兼容,请清空重建该库向量", conv_id=conv_id)
+
+    # 零种子全文兜底(与筑基侧同款提速收紧):向量**已启用**的库跳过——
+    # 向量路马上会跑,兜底捞回的同父块会被向量命中原地替换(质量更高),
+    # 不同父块的边缘片段对回答增益极小,却让 fulltext 成为墙钟大头
+    # (线上 trace:fulltext 合计 4.8s,多库并行下仍占最慢单库)。
+    # 向量未启用的库保持原语义(兜底是它们唯一的正文来源);
+    # 向量启用了但失败降级/零召回 → 下方"片段空手救援路"仍会兜底,不饿死。
+    _fulltext_on = _cfg(app_state, "fulltext_fallback_enabled", True)
+    if not seeds and vector_enabled and _fulltext_on:
+        diagnostics["fulltextSkippedVectorEnabled"] = True
+    if not seeds and not vector_enabled and _fulltext_on:
+        fulltext_hits = _run_fulltext("图谱零命中,全文检索文档片段兜底…", reason="seeds_empty")
+        chunks.extend(fulltext_hits)
+    diagnostics["fulltextHits"] = len(fulltext_hits)
+
     if vector_enabled:
-        _stage("kb_search.vector", "向量检索相似文档片段…")
+        _stage("kb_search.vector", "向量检索相似文档片段…", {"kb": kb.get("name") or ""})
         _t0 = time.monotonic()
         _err = None
         _search_failed = False
@@ -598,7 +696,11 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
     # 该文档全部片段都不相似——放开范围全库重查一轮,不能空手而归
     # (标注短路/答案生成在 kb_search 层,这里保证 chunks 有料)。
     if auto_doc_scope is not None and not chunks and vector_enabled:
-        _stage("kb_search.vector", "指定文档内零召回,放开范围全库检索…")
+        _stage(
+            "kb_search.vector",
+            "指定文档内零召回,放开范围全库检索…",
+            {"kb": kb.get("name") or "", "docScope": len(auto_doc_scope or set())},
+        )
         diagnostics["docScopeRelaxed"] = True
         _t0 = time.monotonic()
         _err = None
@@ -639,6 +741,18 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                                    for h in chunks]},
                 duration_ms=int((time.monotonic() - _t0) * 1000),
                 error=_err, conv_id=conv_id)
+
+    # 兜底的兜底(与筑基侧 9ad54365 同源):图谱有命中但片段路空手
+    # (seeds 命中使上文零命中兜底未触发,而向量未启用/失败/零召回)时,
+    # 整轮回答只剩三元组可依——反向包含第 4 级匹配与意图拆词上线后,
+    # 这类"种子命中、向量未开"的库会常态化出现。仍走全文捞原文,保证
+    # "有命中也有片段";开关与零命中路共用。
+    if not chunks and not fulltext_hits and _fulltext_on:
+        fulltext_hits = _run_fulltext(
+            "图谱命中无片段,全文检索文档片段兜底…", reason="seeds_hit_but_no_chunks"
+        )
+        chunks.extend(fulltext_hits)
+        diagnostics["fulltextHits"] = len(fulltext_hits)
 
     return {"intent": intent, "seeds": seeds, "subgraph": subgraph,
             "chunks": chunks, "diagnostics": diagnostics}
@@ -732,19 +846,29 @@ def linearize_context(retrieved: Dict[str, Any]) -> Dict[str, List[str]]:
 # ── D17 检索自主循环(证据不足时补检一轮) ─────────────────────
 
 
-def _judge_evidence(app_state, kb, query: str, retrieved: Dict[str, Any],
-                    conv_id: Optional[str]) -> Optional[str]:
-    """D17 证据充分性判定:不足时返回改写 query(补检用),足够返回 None。
+def _judge_evidence(app_state, kbs, query: str, retrieved: Dict[str, Any],
+                    conv_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """D17 证据充分性判定:需要补检时返回补检意图
+    {entities, keywords, hop, better_query};无需补检返回 None。
 
     轻量 chat_json 判定,fail-open(异常/格式坏都 None=按原行为直接
     回答,补检是增强不是依赖)。零命中不判(摘要块/兜底路已尽力,
     同 query 补检无增益)。
+
+    2026-11-28 收窄(全量 110 轮统计:补检 35 次仅 7 次真有效):
+    - 判定输入修诚实:跨库合并结果如实标注库名(不再冒充 kbs[0]),
+      预览 150→300 字,片段带来源库标签——窗口太窄是误判"不足"的
+      主因之一(强检目录轮答案就在 top 片段里,150 字截断看不见);
+    - verdict 加 relevant:范围外问题(闲聊/证照办理等,检索相似度
+      高但主题无关)不再白跑补检——27/35 白补的最大来源;
+    - 补检意图由判定顺带产出:省掉改写后的第二次 kg.query LLM 调用
+      (实测 2.2~3.3s/轮,32% 的轮触发)。
     """
     chunks = retrieved.get("chunks") or []
     if not chunks:
         return None
     preview = "\n".join(
-        f"- 〔{c.get('docName') or '?'}〕{(c.get('text') or '')[:150]}"
+        f"- 〔{c.get('kbName') or c.get('docName') or '?'}〕{(c.get('text') or '')[:300]}"
         for c in chunks[:6])
     try:
         # render 在 try 内(评审 P2-1):模板缺失/损坏按"判定失败"处理,
@@ -753,7 +877,7 @@ def _judge_evidence(app_state, kb, query: str, retrieved: Dict[str, Any],
             "knowledge_graph",
             "sufficiency",
             query=query,
-            kb_name=kb.get("name") or "",
+            kb_names="、".join(kb.get("name") or "" for kb in kbs),
             preview=preview,
         )
         data = app_state.llm_client.chat_json(
@@ -761,8 +885,26 @@ def _judge_evidence(app_state, kb, query: str, retrieved: Dict[str, Any],
             temperature=0.0, conv_id=conv_id, stage="kg.sufficiency")
         if not isinstance(data, dict) or data.get("sufficient") is not False:
             return None
+        if data.get("relevant") is False:
+            # 范围外:补检无增益,答案层按"资料无关"规则干净拒答
+            return None
         bq = str(data.get("better_query") or "").strip()
-        return bq[:120] or None
+        if not bq:
+            return None
+
+        def _clean_list(key: str, limit: int) -> List[str]:
+            return [
+                str(x).strip() for x in (data.get(key) or []) if str(x).strip()
+            ][:limit]
+
+        hop = data.get("hop")
+        hop = int(hop) if isinstance(hop, (int, str)) and str(hop).isdigit() else 1
+        return {
+            "entities": _clean_list("entities", 10),
+            "keywords": _clean_list("keywords", 8),
+            "hop": max(1, min(hop, 3)),
+            "better_query": bq[:120],
+        }
     except Exception as e:
         logger.warning(f"D17 证据判定失败(跳过补检,按原行为回答): {e}")
         return None
@@ -797,6 +939,12 @@ def _merge_retrieved(base: Dict[str, Any], extra: Dict[str, Any],
                          "edges": list(edges.values())}}
 
 
+#: 多库关系词表合并上限(与筑基侧 9ad54365 同源):库一多时按 schema 多样性
+#: (而非库数)有界增长,封顶防极端租户把意图 prompt 撑爆(超出截断,
+#: 保持传入顺序=大库优先)
+_RELATION_TYPES_MERGE_CAP = 40
+
+
 def _merged_relation_types(kbs: List[Dict[str, Any]]) -> List[Any]:
     """多库 relation_types 合并去重(保持传入顺序)——意图解析的共享口径。"""
     rel_types, seen = [], set()
@@ -806,7 +954,7 @@ def _merged_relation_types(kbs: List[Dict[str, Any]]) -> List[Any]:
             if name and name not in seen:
                 seen.add(name)
                 rel_types.append(rt)
-    return rel_types
+    return rel_types[:_RELATION_TYPES_MERGE_CAP]
 
 
 def _requery_once(app_state, kbs, query: str, retrieved: Dict[str, Any],
@@ -816,31 +964,49 @@ def _requery_once(app_state, kbs, query: str, retrieved: Dict[str, Any],
 
     多库补检走逐库 hybrid_retrieve+轻合并(不递归整个回答函数——
     那会白烧一次回答生成)。失败降级首轮结果。
+
+    2026-11-28:判定器直接产出补检意图(entities/keywords/hop)——
+    省掉改写后的第二次 parse_query_intent LLM 调用(线上实测
+    2.2~3.3s/轮;对短改写词的意图解析本来就是判定顺带能做的)。
+    逐库重解析白烧 N 次的老坑(2026-11-27 修)同样规避。
     """
     from domains.knowledge_graph import runtime as _rt  # noqa: F401(口径引用)
-    _stage("kb_search.requery", "核查检索证据是否充分…")
-    bq = _judge_evidence(app_state, kbs[0], query, retrieved, conv_id)
-    if not bq:
+    _stage(
+        "kb_search.requery",
+        "核查检索证据是否充分…",
+        {"kbs": "、".join(k.get("name") or "" for k in kbs)},
+    )
+    bq_intent = _judge_evidence(app_state, kbs, query, retrieved, conv_id)
+    if not bq_intent:
         return retrieved
-    _stage("kb_search.requery", f"证据不足,换角度补检:{bq[:30]}…")
+    bq = bq_intent["better_query"]
+    _stage(
+        "kb_search.requery",
+        f"证据不足,换角度补检:{bq[:30]}…",
+        {"requery": bq[:60], "kbs": "、".join(k.get("name") or "" for k in kbs)},
+    )
     try:
-        # 补检意图一次解析、全库共享(与首轮同款硬约束):逐库重解析会
-        # 白烧 N 次 kg.query LLM(线上 3 库实测多耗 ~6.5s),且重发
-        # kb_search.intent 让前端进度条倒退
-        bq_intent = parse_query_intent(
-            app_state, bq, _merged_relation_types(kbs), conv_id=conv_id)
         # 补检 chunks 必须带库标注(kbId/kbName,与筑基侧同源 2026-11-27):
         # 跨库补检经 _merge_retrieved 整体替换 merged_chunks,不标注则
         # sources.kbId 全 None,前端参考文档清单缺 kbId 不亮下载按钮
         per_extra = []
-        for kb in kbs:
-            _r = hybrid_retrieve(app_state, kb, bq, conv_id=conv_id,
-                                 top_k=top_k, on_stage=_stage,
-                                 intent=bq_intent, doc_filter=doc_filter,
-                                 auto_doc_scope_enabled=False)
-            for _c in _r.get('chunks') or []:
-                _c['kbName'] = kb.get('name') or ''
-                _c['kbId'] = kb['id']
+        for kb, _r in zip(
+            kbs,
+            _retrieve_kbs_parallel(
+                app_state,
+                kbs,
+                bq,
+                conv_id=conv_id,
+                top_k=top_k,
+                on_stage=_stage,
+                intent=bq_intent,
+                doc_filter=doc_filter,
+                auto_doc_scope_enabled=False,
+            ),
+        ):
+            for _c in _r.get("chunks") or []:
+                _c["kbName"] = kb.get("name") or ""
+                _c["kbId"] = kb["id"]
             per_extra.append(_r)
         extra = per_extra[0]
         for r in per_extra[1:]:
@@ -853,29 +1019,100 @@ def _requery_once(app_state, kbs, query: str, retrieved: Dict[str, Any],
 
 # ── 综合回答 ─────────────────────────────────────────────────
 
+
+def _answer_llm(
+    app_state, prompt: str, temperature: float, conv_id: Optional[str], on_delta=None
+) -> str:
+    """综合回答的 LLM 调用(单/多库共用)。on_delta 提供时走流式
+    (delta 逐段回调→前端打字机,首字时间从等整段生成降到 ~1s),
+    否则与旧 chat() 同步调用完全一致。
+
+    流式失败降级同步调用(增强不阻断;与 D17 fail-open 同哲学)。
+    最终答案文本两路口径一致(拼接 strip)。
+    """
+    messages = [{"role": "user", "content": prompt}]
+    if on_delta is None:
+        return app_state.llm_client.chat(
+            messages, temperature=temperature, conv_id=conv_id, stage="kg.answer"
+        ).strip()
+    try:
+        parts: List[str] = []
+        for delta in app_state.llm_client.chat_stream(
+            messages, temperature=temperature, conv_id=conv_id, stage="kg.answer"
+        ):
+            parts.append(delta)
+            try:
+                on_delta(delta)
+            except Exception:
+                pass  # delta 回调失败不影响生成
+        text = "".join(parts).strip()
+        if text:
+            return text
+        # 流式拿到空结果(reasoning-only 等极端)——降级同步重取
+        logger.warning("kg.answer 流式结果为空,降级同步调用")
+    except Exception as e:
+        logger.warning(f"kg.answer 流式失败,降级同步调用: {e}")
+    return app_state.llm_client.chat(
+        messages, temperature=temperature, conv_id=conv_id, stage="kg.answer"
+    ).strip()
+
+
 def answer_question(app_state, kb: Dict[str, Any], query: str,
                     conv_id: Optional[str] = None,
                     retrieved: Optional[Dict[str, Any]] = None,
                     top_k: Optional[int] = None,
                     on_stage=None,
+                    on_delta=None,
                     doc_filter: Optional[set] = None) -> Dict[str, Any]:
     """混合检索 + LLM 综合回答。Returns:
     {answer, cited_chunks, subgraph, chunks, intent, sources}
 
     on_stage(stage_key, message): 检索各阶段的进度回调(kb_search 透传给
     ctx.emit → 前端 pipeline 进度条)。None 时无副作用(REST /search 直调)。
+    on_delta(text): 回答生成增量回调(前端打字机);None 走同步调用。
     """
-    def _stage(key: str, message: str) -> None:
+    def _stage(key: str, message: str, detail: Optional[Dict] = None) -> None:
         if on_stage is not None:
             try:
-                on_stage(key, message)
+                # detail 非空才走 3 参(兼容既有 2 参 on_stage 实现)
+                if detail is not None:
+                    on_stage(key, message, detail)
+                else:
+                    on_stage(key, message)
             except Exception:
                 pass  # 进度回调失败不拖垮检索
 
     if retrieved is None:
+        # 收录范围声明进意图解析(与筑基侧 0ddddaef 同源):范围外问题在
+        # 检索前判 out_of_scope → 零检索干净拒答。intent 显式传入使
+        # hybrid_retrieve 不再二次解析(零新增调用);无声明恒 False。
+        kb_desc = (kb.get("description") or "").strip()
+        kb_scopes = [f"{kb.get('name') or ''}：{kb_desc}"] if kb_desc else []
+        # 实体词表候选(与筑基侧 9ad54365 同源,提示词动态化):图谱词典
+        # 召回,零新增 LLM 调用——与关系词表同一次 kg.query 一起注入。
+        candidates = _entity_lexicon_candidates(app_state, [kb], query)
+        intent = parse_query_intent(
+            app_state,
+            query,
+            (kb.get("schema") or {}).get("relation_types") or [],
+            conv_id=conv_id,
+            kb_scopes=kb_scopes,
+            entity_candidates=candidates,
+        )
+        if intent.get("out_of_scope"):
+            _stage("kb_search.out_of_scope", "问题超出知识库收录范围,建议人工确认")
+            return {
+                "answer": "知识库中未找到相关内容,请联系相关业务人员人工确认",
+                "cited_chunks": [],
+                "kb": {"id": kb["id"], "name": kb.get("name") or ""},
+                "intent": intent,
+                "subgraph": {"nodes": [], "edges": []},
+                "chunks": [],
+                "sources": {"entities": [], "chunks": []},
+            }
         retrieved = hybrid_retrieve(app_state, kb, query, conv_id=conv_id,
                                     top_k=top_k, on_stage=_stage,
-                                    doc_filter=doc_filter)
+                                    intent=intent, doc_filter=doc_filter)
         # D17 检索自主循环(auto_retrieve_loop 默认开,仅补检一轮):
         # 判定 fail-open,补检失败降级首轮结果
         if _cfg(app_state, "auto_retrieve_loop", True):
@@ -900,11 +1137,30 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
     # 编号权威源自动对齐新序——与 rerank 出站调用默认关的口径不同
     if retrieved.get("chunks") and _cfg(app_state, "reorder_enabled", True):
         retrieved["chunks"] = _reorder_lost_in_middle(retrieved["chunks"])
-    _stage("kb_search.assemble", "整理三元组与文档片段…")
+    _stage(
+        "kb_search.assemble",
+        "整理三元组与文档片段…",
+        {
+            "intent": {
+                k: (retrieved.get("intent") or {}).get(k)
+                for k in ("entities", "keywords", "hop")
+            },
+            "seeds": [
+                f"{s.get('name')}({s.get('type') or '?'})"
+                for s in (retrieved.get("seeds") or [])[:10]
+            ],
+            "triples": len(linearize_context(retrieved)["triples"]),
+            "chunks": len(retrieved.get("chunks") or []),
+            "kb": kb.get("name") or "",
+        },
+    )
     ctx = linearize_context(retrieved)
 
-    _stage("kb_search.answer", f"综合回答(依据 {len(ctx['triples'])} 条三元组 / "
-                               f"{len(ctx['chunk_texts'])} 个文档片段)…")
+    _stage(
+        "kb_search.answer",
+        f"综合回答(依据 {len(ctx['triples'])} 条三元组 / {len(ctx['chunk_texts'])} 个文档片段)…",
+        {"triples": len(ctx["triples"]), "chunks": len(ctx["chunk_texts"]), "kb": kb.get("name") or ""},
+    )
     prompt = _prompt_loader().render(
         "knowledge_graph", "answer",
         no_answer_text=_cfg(app_state, "no_answer_text", _NO_ANSWER_TEXT),
@@ -917,23 +1173,25 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
         chunk_texts=ctx["chunk_texts"],
     )
     temperature = int(_cfg(app_state, "answer_temperature", 30)) / 100.0
-    answer = app_state.llm_client.chat(
-        [{"role": "user", "content": prompt}],
-        temperature=temperature, conv_id=conv_id, stage="kg.answer",
-    ).strip()
+    answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
 
     # D29 块命中统计:被引用块([片段:N] 解析)hit_count+1——"哪些知识
     # 真被用"的治理数据。编号权威源=chunks 顺序;子块 id 去掉 #i 归到
-    # 父块;失败静默(统计项不拖垮回答主链路)
-    try:
-        _cited = parse_cited_chunks(answer)
-        _chunks_now = retrieved.get("chunks") or []
-        _ids = {(_chunks_now[n - 1].get("chunkId") or "").split("#", 1)[0]
-                for n in _cited if 0 < n <= len(_chunks_now)}
-        if _ids:
-            runtime.get_kg_store(app_state).bump_chunk_hits(sorted(_ids))
-    except Exception as e:
-        logger.warning(f"hit_count 统计失败(不阻断): {e}")
+    # 父块;失败静默(统计项不拖垮回答主链路)。与筑基侧 9ad54365 同源
+    # 起转后台守护线程:纯统计旁路,不占回答墙钟;进程退出丢当轮统计
+    # 可接受。
+    def _bump_hits_single():
+        try:
+            _cited = parse_cited_chunks(answer)
+            _chunks_now = retrieved.get("chunks") or []
+            _ids = {(_chunks_now[n - 1].get("chunkId") or "").split("#", 1)[0]
+                    for n in _cited if 0 < n <= len(_chunks_now)}
+            if _ids:
+                runtime.get_kg_store(app_state).bump_chunk_hits(sorted(_ids))
+        except Exception as e:
+            logger.warning(f"hit_count 统计失败(不阻断): {e}")
+
+    threading.Thread(target=_bump_hits_single, name="kg-hit-count", daemon=True).start()
 
     # 来源汇总(前端引用展示;chunk 带 text 摘要供点击查看)
     sub = retrieved.get("subgraph") or {}
@@ -978,12 +1236,74 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
 
 # ── 跨库(多库)综合回答 ─────────────────────────────────────
 
+
+def _retrieve_kbs_parallel(
+    app_state,
+    kbs: List[Dict[str, Any]],
+    query: str,
+    *,
+    conv_id: Optional[str],
+    top_k: Optional[int],
+    on_stage=None,
+    intent: Optional[Dict[str, Any]],
+    doc_filter: Optional[set],
+    auto_doc_scope_enabled: bool = True,
+) -> List[Dict[str, Any]]:
+    """逐库 hybrid_retrieve,线程池并发、按索引保序(与筑基侧 9ad54365 同源)。
+
+    worker 数=multi_kb_retrieve_workers(默认 4,1=退回串行);任一库
+    失败向上抛(调用方既有异常语义不变——首轮抛给 kb_search 工具层,
+    补检轮被 _requery_once 捕获降级)。
+    """
+    try:
+        _workers_cfg = int(_cfg(app_state, "multi_kb_retrieve_workers", 4))
+    except (TypeError, ValueError):
+        _workers_cfg = 4
+    workers = max(1, min(len(kbs), _workers_cfg))
+    if workers == 1 or len(kbs) == 1:
+        return [
+            hybrid_retrieve(
+                app_state,
+                kb,
+                query,
+                conv_id=conv_id,
+                top_k=top_k,
+                on_stage=on_stage,
+                intent=intent,
+                doc_filter=doc_filter,
+                auto_doc_scope_enabled=auto_doc_scope_enabled,
+            )
+            for kb in kbs
+        ]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(kb: Dict[str, Any]):
+        return hybrid_retrieve(
+            app_state,
+            kb,
+            query,
+            conv_id=conv_id,
+            top_k=top_k,
+            on_stage=on_stage,
+            intent=intent,
+            doc_filter=doc_filter,
+            auto_doc_scope_enabled=auto_doc_scope_enabled,
+        )
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kg-retrieve") as ex:
+        futs = [ex.submit(_one, kb) for kb in kbs]
+        return [f.result() for f in futs]
+
+
 def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
                           conv_id: Optional[str] = None,
                           top_k: Optional[int] = None,
                           on_stage=None,
+                          on_delta=None,
                           doc_filter: Optional[set] = None) -> Dict[str, Any]:
     """跨库检索 + LLM 综合回答(N3:知识库检索支持跨库)。
+
+    on_delta(text): 回答生成增量回调(前端打字机);None 走同步调用。
 
     合并策略:
       - 意图解析**一次**:所有库共享同一 query 意图(硬约束——多库不重复
@@ -1000,10 +1320,14 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
     Returns: {answer, cited_chunks, kb, kbs, intent, subgraph, chunks, sources}
       kb 为展示兼容字段(前端卡片标题用):{id: "", name: 库名拼接}。
     """
-    def _stage(key: str, message: str) -> None:
+    def _stage(key: str, message: str, detail: Optional[Dict] = None) -> None:
         if on_stage is not None:
             try:
-                on_stage(key, message)
+                # detail 非空才走 3 参(兼容既有 2 参 on_stage 实现)
+                if detail is not None:
+                    on_stage(key, message, detail)
+                else:
+                    on_stage(key, message)
             except Exception:
                 pass  # 进度回调失败不拖垮检索
 
@@ -1014,22 +1338,59 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
     kbs = [kb for kb in kbs if not (kb["id"] in _seen or _seen.add(kb["id"]))]
     if len(kbs) == 1:
         result = answer_question(app_state, kbs[0], query, conv_id=conv_id,
-                                top_k=top_k, on_stage=on_stage, doc_filter=doc_filter)
+                                top_k=top_k, on_stage=on_stage,
+                                # 打字机增量透传(与筑基侧 9ad54365 同源):
+                                # 委托路曾漏传,单库用户回答整段一次性刷出
+                                # ——与多库主路同款行为。
+                                on_delta=on_delta,
+                                doc_filter=doc_filter)
         result["kbs"] = [{"id": kbs[0]["id"], "name": kbs[0].get("name") or ""}]
         return result
 
     # ── 意图解析一次(所有库共享) ──
-    _stage("kb_search.intent", "解析检索意图(实体/关键词/跳数)…")
+    # 收录范围声明进意图解析(与筑基侧 0ddddaef 同源):范围外问题在
+    # 检索前判 out_of_scope → 零检索干净拒答(意图 1 次 LLM 全链仅此一
+    # 调,检索两轮/判定/补检/综合回答全跳)。无声明恒 False。
+    kb_scopes = [
+        f"{kb.get('name') or ''}：{(kb.get('description') or '').strip()}"
+        for kb in kbs
+        if (kb.get('description') or '').strip()
+    ]
+    # 实体词表候选(与筑基侧 9ad54365 同源):各库词典召回合并去重,与
+    # 多库关系词表同款合并口径(单库列表已在 answer_question 内处理,
+    # 不走这里)。候选先算再发阶段:阶段明细带上候选数,壳不空。
+    candidates = _entity_lexicon_candidates(app_state, kbs, query)
+    _stage(
+        "kb_search.intent",
+        "解析检索意图(实体/关键词/跳数)…",
+        {"kbs": "、".join(kb.get("name") or "" for kb in kbs), "lexiconCandidates": len(candidates)},
+    )
     intent = parse_query_intent(
-        app_state, query, _merged_relation_types(kbs), conv_id=conv_id)
+        app_state, query, _merged_relation_types(kbs), conv_id=conv_id,
+        kb_scopes=kb_scopes, entity_candidates=candidates)
+    if intent.get("out_of_scope"):
+        _stage("kb_search.out_of_scope", "问题超出知识库收录范围,建议人工确认")
+        return {
+            "answer": "知识库中未找到相关内容,请联系相关业务人员人工确认",
+            "cited_chunks": [],
+            "kb": {"id": "", "name": "、".join(kb.get("name") or "" for kb in kbs)},
+            "kbs": [{"id": kb["id"], "name": kb.get("name") or ""} for kb in kbs],
+            "intent": intent,
+            "subgraph": {"nodes": [], "edges": []},
+            "chunks": [],
+            "sources": {"entities": [], "chunks": []},
+        }
 
     # ── 逐库检索(共享意图,图谱/向量各库独立;graph 阶段由
     # hybrid_retrieve 自带库名上报,不在此重复发) ──
-    per_kb: List[Dict[str, Any]] = []
-    for kb in kbs:
-        per_kb.append(hybrid_retrieve(
-            app_state, kb, query, conv_id=conv_id, top_k=top_k,
-            on_stage=_stage, intent=intent, doc_filter=doc_filter))
+    # 逐库并行(与筑基侧 9ad54365 同款提速):多库串行 ~N×单库是墙钟大头,
+    # 并发后墙钟≈最慢单库。结果按索引回填,顺序与串行完全一致(合并/
+    # 编号权威源不受影响);异常向上抛(与串行同语义,不静默吞)。下游
+    # 存储(psycopg 池/EmbedCache/限速器/本地 ONNX)均线程安全,已核对。
+    per_kb: List[Dict[str, Any]] = _retrieve_kbs_parallel(
+        app_state, kbs, query,
+        conv_id=conv_id, top_k=top_k, on_stage=_stage,
+        intent=intent, doc_filter=doc_filter)
 
     # ── 合并 ──
     # chunks:跨库按相似度排序取全局 top_k;逐条标注库来源(kbName 进
@@ -1109,11 +1470,34 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         merged_chunks = _reorder_lost_in_middle(merged_chunks)
         retrieved["chunks"] = merged_chunks
 
-    _stage("kb_search.assemble", "整理三元组与文档片段…")
+    _stage(
+        "kb_search.assemble",
+        "整理三元组与文档片段…",
+        {
+            "intent": {
+                k: (retrieved.get("intent") or {}).get(k)
+                for k in ("entities", "keywords", "hop")
+            },
+            "seeds": [
+                f"{s.get('name')}({s.get('type') or '?'})"
+                for s in (retrieved.get("seeds") or [])[:10]
+            ],
+            "triples": len(linearize_context(retrieved)["triples"]),
+            "chunks": len(retrieved.get("chunks") or []),
+            "kbs": "、".join(kb.get("name") or "" for kb in kbs),
+        },
+    )
     ctx = linearize_context(retrieved)
 
-    _stage("kb_search.answer", f"综合回答(依据 {len(ctx['triples'])} 条三元组 / "
-                               f"{len(ctx['chunk_texts'])} 个文档片段)…")
+    _stage(
+        "kb_search.answer",
+        f"综合回答(依据 {len(ctx['triples'])} 条三元组 / {len(ctx['chunk_texts'])} 个文档片段)…",
+        {
+            "triples": len(ctx["triples"]),
+            "chunks": len(ctx["chunk_texts"]),
+            "kbs": "、".join(kb.get("name") or "" for kb in kbs),
+        },
+    )
     prompt = _prompt_loader().render(
         "knowledge_graph", "answer",
         no_answer_text=_cfg(app_state, "no_answer_text", _NO_ANSWER_TEXT),
@@ -1127,23 +1511,25 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         chunk_texts=ctx["chunk_texts"],
     )
     temperature = int(_cfg(app_state, "answer_temperature", 30)) / 100.0
-    answer = app_state.llm_client.chat(
-        [{"role": "user", "content": prompt}],
-        temperature=temperature, conv_id=conv_id, stage="kg.answer",
-    ).strip()
+    answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
 
     # D29 块命中统计:被引用块([片段:N] 解析)hit_count+1——"哪些知识
     # 真被用"的治理数据。编号权威源=chunks 顺序;子块 id 去掉 #i 归到
-    # 父块;失败静默(统计项不拖垮回答主链路)
-    try:
-        _cited = parse_cited_chunks(answer)
-        _chunks_now = retrieved.get("chunks") or (merged_chunks or [])
-        _ids = {(_chunks_now[n - 1].get("chunkId") or "").split("#", 1)[0]
-                for n in _cited if 0 < n <= len(_chunks_now)}
-        if _ids:
-            runtime.get_kg_store(app_state).bump_chunk_hits(sorted(_ids))
-    except Exception as e:
-        logger.warning(f"hit_count 统计失败(不阻断): {e}")
+    # 父块;失败静默(统计项不拖垮回答主链路)。与筑基侧 9ad54365 同源
+    # 起转后台守护线程:纯统计旁路,不占回答墙钟;进程退出丢当轮统计
+    # 可接受。
+    def _bump_hits_multi():
+        try:
+            _cited = parse_cited_chunks(answer)
+            _chunks_now = retrieved.get("chunks") or (merged_chunks or [])
+            _ids = {(_chunks_now[n - 1].get("chunkId") or "").split("#", 1)[0]
+                    for n in _cited if 0 < n <= len(_chunks_now)}
+            if _ids:
+                runtime.get_kg_store(app_state).bump_chunk_hits(sorted(_ids))
+        except Exception as e:
+            logger.warning(f"hit_count 统计失败(不阻断): {e}")
+
+    threading.Thread(target=_bump_hits_multi, name="kg-hit-count", daemon=True).start()
 
     # 来源汇总:实体跨库合并去重(展示名);chunks 带库来源标注
     entities: List[str] = []

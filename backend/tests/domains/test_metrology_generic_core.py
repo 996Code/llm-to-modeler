@@ -38,7 +38,8 @@ def capability(properties=None, required=None):
 
 def context(data, conv='generic-core'):
     return SimpleNamespace(llm_client=LLM(data), session_state=Mem(), conv_id=conv,
-                           user_id='alice', emit=lambda *a: None)
+                           user_id='alice', emit=lambda *a: None,
+                           trace=lambda *a, **k: None)
 
 
 @pytest.fixture(autouse=True)

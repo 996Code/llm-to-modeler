@@ -2,6 +2,14 @@
 
 覆盖:判定 fail-open(异常/格式坏/充分=跳过)、零命中不判、
 融合去重保留高分、块数上限、补检失败降级首轮。
+
+2026-11-28 契约升级(判定收窄+补检意图合并,与筑基侧 f1c0e15f 同源):
+  - _judge_evidence 入参 kbs(列表,跨库如实标注)替代单库 dict;
+  - 判定 verdict 加 relevant(范围外不补检)、entities/keywords/hop
+    (补检意图由判定顺带产出);
+  - 返回值从"改写词字符串"改为补检意图 dict
+    {entities, keywords, hop, better_query}——_requery_once 不再调
+    parse_query_intent(省一次 kg.query LLM)。
 """
 import pytest
 
@@ -12,19 +20,34 @@ from tests.domains.test_knowledge_graph_m4 import MockLLM, env  # noqa: F401
 
 
 class _SufficiencyLLM(MockLLM):
-    """kg.sufficiency 阶段返回可脚本化判定。"""
+    """kg.sufficiency 阶段返回可脚本化判定(新契约:relevant+结构化意图)。"""
 
-    def __init__(self, sufficient=True, better=""):
+    def __init__(self, sufficient=True, better="", relevant=True, entities=None, keywords=None, hop=2):
         super().__init__()
         self._sufficient, self._better = sufficient, better
+        self._relevant = relevant
+        self._entities = entities if entities is not None else ["实体A"]
+        self._keywords = keywords if keywords is not None else ["关键词B"]
+        self._hop = hop
         self.calls = 0
 
     def chat_json(self, messages, temperature=None, conv_id=None, stage=None, model=None):
         if stage == "kg.sufficiency":
             self.calls += 1
-            return {"sufficient": self._sufficient, "better_query": self._better}
+            return {
+                "relevant": self._relevant,
+                "sufficient": self._sufficient,
+                "better_query": self._better,
+                "entities": self._entities,
+                "keywords": self._keywords,
+                "hop": self._hop,
+            }
         return super().chat_json(messages, temperature=temperature,
                                  conv_id=conv_id, stage=stage, model=model)
+
+
+def _kbs():
+    return [{"id": "k1", "name": "库一"}]
 
 
 def _retrieved(*scores):
@@ -35,17 +58,34 @@ def _retrieved(*scores):
 
 class TestJudgeEvidence:
 
-    def test_不足时返回改写词(self, env):
-        llm = _SufficiencyLLM(sufficient=False, better="劳动合同解除条件")
+    def test_不足时返回补检意图(self, env):
+        llm = _SufficiencyLLM(sufficient=False, better="劳动合同解除条件", hop=3)
         env.app_state.llm_client = llm
-        bq = _judge_evidence(env.app_state, {"name": "库"}, "q", _retrieved(0.8), "c")
-        assert bq == "劳动合同解除条件"
+        intent = _judge_evidence(env.app_state, _kbs(), "q", _retrieved(0.8), "c")
+        assert intent == {
+            "entities": ["实体A"],
+            "keywords": ["关键词B"],
+            "hop": 3,
+            "better_query": "劳动合同解除条件",
+        }
 
     def test_充分时返回None(self, env):
         llm = _SufficiencyLLM(sufficient=True)
         env.app_state.llm_client = llm
-        assert _judge_evidence(env.app_state, {"name": "库"}, "q",
+        assert _judge_evidence(env.app_state, _kbs(), "q",
                                _retrieved(0.8), "c") is None
+
+    def test_范围外不补检(self, env):
+        """relevant=false(问题超出收录范围):补检无意义,直接 None。"""
+        llm = _SufficiencyLLM(sufficient=False, better="闲聊补检词", relevant=False)
+        env.app_state.llm_client = llm
+        assert _judge_evidence(env.app_state, _kbs(), "q", _retrieved(0.8), "c") is None
+
+    def test_无改写词不补检(self, env):
+        """sufficient=false 但 better_query 缺失:无从补检,返回 None。"""
+        llm = _SufficiencyLLM(sufficient=False, better="")
+        env.app_state.llm_client = llm
+        assert _judge_evidence(env.app_state, _kbs(), "q", _retrieved(0.8), "c") is None
 
     def test_异常fail_open(self, env):
         class _Boom(MockLLM):
@@ -55,28 +95,36 @@ class TestJudgeEvidence:
                 return super().chat_json(*a, **k)
 
         env.app_state.llm_client = _Boom()
-        assert _judge_evidence(env.app_state, {"name": "库"}, "q",
+        assert _judge_evidence(env.app_state, _kbs(), "q",
                                _retrieved(0.8), "c") is None
 
     def test_零命中不判定(self, env):
         llm = _SufficiencyLLM(sufficient=False, better="x")
         env.app_state.llm_client = llm
-        assert _judge_evidence(env.app_state, {"name": "库"}, "q",
+        assert _judge_evidence(env.app_state, _kbs(), "q",
                                {"chunks": [], "subgraph": {}}, "c") is None
         assert llm.calls == 0  # 零命中直接短路,判定调用都不发
 
     def test_改写词超长截断(self, env):
         llm = _SufficiencyLLM(sufficient=False, better="长" * 300)
         env.app_state.llm_client = llm
-        assert len(_judge_evidence(env.app_state, {"name": "库"}, "q",
-                                   _retrieved(0.8), "c")) <= 120
+        intent = _judge_evidence(env.app_state, _kbs(), "q", _retrieved(0.8), "c")
+        assert len(intent["better_query"]) <= 120
+
+    def test_hop越界钳制(self, env):
+        llm = _SufficiencyLLM(sufficient=False, better="x", hop="9")
+        env.app_state.llm_client = llm
+        intent = _judge_evidence(env.app_state, _kbs(), "q", _retrieved(0.8), "c")
+        assert intent["hop"] == 3  # max(1, min(hop, 3))
 
 
 class TestRequerySharedIntent:
-    """补检意图一次解析、全库共享(此前逐库重烧 kg.query,线上 3 库白耗 ~6.5s)。"""
+    """补检意图零解析(判定顺带产出,M2):_requery_once 不再调
+    parse_query_intent——此前逐库重烧 kg.query(线上 3 库白耗 ~6.5s),
+    2026-11-28 起连"一次解析"也省掉(判定器直接给结构化意图)。"""
 
-    def test_多库意图只解析一次且共享(self, env, monkeypatch):
-        llm = _SufficiencyLLM(sufficient=False, better="换个角度的检索词")
+    def test_补检意图零次解析且全库共享(self, env, monkeypatch):
+        llm = _SufficiencyLLM(sufficient=False, better="换个角度的检索词", hop=2)
         env.app_state.llm_client = llm
         counter = {"n": 0}
         orig = llm.chat_json
@@ -95,11 +143,11 @@ class TestRequerySharedIntent:
                {"id": "k2", "name": "库二", "schema": {"relation_types": []}}]
         stages = []
         retrieval._requery_once(env.app_state, kbs, "原问题", _retrieved(0.8),
-                                "c", None, lambda k, m: stages.append(k), None)
-        assert counter["n"] == 1, f"补检意图应只解析 1 次,实际 {counter['n']}"
+                                "c", None, lambda k, m, d=None: stages.append(k), None)
+        assert counter["n"] == 0, f"补检不应再解析意图(判定顺带产出),实际 {counter['n']} 次"
         assert len(captured) == 2
-        assert captured[0]["intent"] is captured[1]["intent"]  # 同一意图对象
-        # 补检轮 hybrid 不再各自触发意图解析(传了共享 intent)
+        # 同一意图对象共享给全部库的补检轮
+        assert captured[0]["intent"] is captured[1]["intent"]
         assert all(kw.get("intent") is not None for kw in captured)
 
     def test_核查阶段先于判定上报(self, env, monkeypatch):
@@ -112,7 +160,7 @@ class TestRequerySharedIntent:
         retrieval._requery_once(env.app_state, [{"id": "k", "name": "库",
                                                  "schema": {}}], "q",
                                 _retrieved(0.8), "c", None,
-                                lambda k, m: stages.append((k, m)), None)
+                                lambda k, m, d=None: stages.append((k, m)), None)
         requery_msgs = [m for k, m in stages if k == "kb_search.requery"]
         assert requery_msgs[0].startswith("核查")
         assert requery_msgs[1].startswith("证据不足")
@@ -176,8 +224,14 @@ class TestMultiRequeryAdoption:
                             lambda app_state, kb, q, **kw: seq_results.pop(0))
         monkeypatch.setattr(retrieval, "parse_query_intent",
                             lambda *a, **kw: {"terms": [], "keywords": []})
-        monkeypatch.setattr(retrieval, "_judge_evidence",
-                            lambda *a, **kw: "换个角度的检索词")
+        monkeypatch.setattr(
+            retrieval, "_judge_evidence",
+            lambda *a, **kw: {
+                "entities": ["角度"],
+                "keywords": [],
+                "hop": 1,
+                "better_query": "换个角度的检索词",
+            })
         monkeypatch.setattr(retrieval, "linearize_context",
                             lambda r: {"triples": [], "node_details": [],
                                        "chunk_texts": [c["text"] for c in r["chunks"]]})

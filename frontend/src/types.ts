@@ -99,6 +99,18 @@ export interface Conversation {
 }
 
 /**
+ * 结论卡流式中间态(与筑基侧 6c196a9e 同源,2026-12-03 强检/检测耗时/
+ * 资质结论打字机)。conclusion_delta 字段级事件合并产物,ChatPanel 流式
+ * 卡渲染用;result 到达后整体清空——权威结论卡随 result 落 messages。
+ */
+export interface StreamingConclusionState {
+  decision?: string                 // decision 枚举原文(mandatory/not_mandatory/...)
+  conclusion: string                // 结论文本(增量累积)
+  evidence: { text: string; chunk_refs?: number[] }[]  // 依据条目(逐条到达)
+  suggestion: string                // 建议文本(增量累积)
+}
+
+/**
  * SSE（Server-Sent Events）单次返回的结果。
  * 后端通过流式接口逐个推送 SSEResult，前端据此更新 UI。
  * 字段大多是可选的，因为不同事件类型会带不同的字段子集。

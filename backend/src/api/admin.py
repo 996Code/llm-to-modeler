@@ -305,7 +305,15 @@ def _build_trace(conv: Dict[str, Any], events: List[Dict[str, Any]], calls: List
 
     时间线排序:时间升序;同一毫秒内事件先于调用(事件是轮次边界,
     调用是边界内的活动)——Python sort 稳定,先放事件再放调用即天然满足。
+
+    展示原则(与筑基侧 dfe0e9d3 同源,2026-12-01 定):时间线保留全部
+    调用行(embedding/标题生成也在),可读性靠"补全每行信息"而非删行
+    ——embedding 行由 llm client 记录文本预览(request_data.text),UI
+    formatter 展示"向量化了什么"。异步节点(后台线程,不占主链墙钟)
+    带 asyncNode 标记,前端据此挂「异步」徽标。
     """
+    # 后台线程执行的 LLM 环节(不阻塞主链墙钟;时间戳=后台完成时刻)
+    _ASYNC_TRACE_STAGES = {"conversation_title"}
 
     timeline: List[Dict[str, Any]] = []
     for e in events:
@@ -317,12 +325,17 @@ def _build_trace(conv: Dict[str, Any], events: List[Dict[str, Any]], calls: List
         })
     for c in calls:
         req = c.get("request_data")
+        stage = req.get("stage") if isinstance(req, dict) else None
         timeline.append({
             "at": c["created_at"],
             "type": "call",
             "callType": c["call_type"],
             "endpoint": c["endpoint"],
-            "stage": req.get("stage") if isinstance(req, dict) else None,
+            "stage": stage,
+            # 异步节点标记(与筑基侧 dfe0e9d3 同源):后台线程执行、不阻塞
+            # 主链墙钟(会话标题生成是现行唯一的后台 LLM 任务,conv-title
+            # 线程池)——前端据此挂「异步」徽标,时间戳是完成时刻≠主链时序
+            "asyncNode": stage in _ASYNC_TRACE_STAGES,
             "statusCode": c["status_code"],
             "durationMs": c["duration_ms"],
             "errorMessage": c["error_message"],

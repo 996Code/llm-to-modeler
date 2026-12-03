@@ -69,6 +69,10 @@
                   <span v-if="recallSummary(item)" class="tr-recall">{{ recallSummary(item) }}</span>
                   <span v-if="item.errorMessage" class="tr-err">{{ truncate(item.errorMessage, 60) }}</span>
                   <span class="tr-dur" :class="durClass(item.durationMs)">{{ fmtMs(item.durationMs ?? null) }}</span>
+                  <a-tag v-if="(item as any).asyncNode" color="blue" class="tr-async"
+                    title="后台线程执行,不阻塞主链——此处时间戳为后台完成时刻,主链墙钟不含等待">
+                    异步
+                  </a-tag>
                   <a-tag v-if="item.statusCode != null && item.statusCode >= 400" color="red" class="tr-code">{{ item.statusCode }}</a-tag>
                   <span class="tr-ts">{{ fmtTime(item.at) }}</span>
                   <DownOutlined class="tr-arrow" :class="{ open: expandedRows.has(rowKey(turn.index, idx)) }" />
@@ -325,6 +329,7 @@ watch(() => props.convId, load)
 .dur-orange { color: #ea580c; }
 .dur-red { color: #dc2626; }
 .tr-code { font-size: 11px; line-height: 16px; }
+.tr-async { font-size: 11px; line-height: 16px; margin-right: 0; }
 .tr-err { font-size: 12px; color: #ef4444; }
 .tr-arrow { font-size: 10px; color: #b6bdc9; flex-shrink: 0; transition: transform 0.15s; }
 .tr-arrow.open { transform: rotate(180deg); }

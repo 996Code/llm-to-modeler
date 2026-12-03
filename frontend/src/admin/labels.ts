@@ -50,6 +50,7 @@ export const STAGE_LABELS: Record<string, string> = {
   'kg.query': 'LLM·检索意图解析',
   'kg.query_embed': 'LLM·查询向量化',
   'kg.answer': 'LLM·组织回答',
+  'conversation_title': 'LLM·会话标题生成(后台)',
   'kg.find_entities': '图谱·种子实体匹配',
   'kg.subgraph': '图谱·子图召回',
   'kg.vector_search': '向量·相似检索',

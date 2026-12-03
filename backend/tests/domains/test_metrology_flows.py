@@ -45,9 +45,14 @@ class FakeCtx:
         self.session_state = mem or FakeMem()
         self.conv_id = conv_id
         self.emitted = []
+        self.traces = []
 
     def emit(self, event, *args):
         self.emitted.append((event, args))
+
+    def trace(self, stage, title="", status="info", duration_ms=None, detail=None):
+        self.traces.append({"stage": stage, "title": title, "status": status,
+                            "duration_ms": duration_ms, "detail": detail})
 
 
 @pytest.fixture(autouse=True)

@@ -16,6 +16,14 @@ export interface MetrologyView {
 const INSTRUMENT_KEYS = ['name', 'model', 'measureRange', 'accuracy', 'feeYuan',
   'mandatoryL1', 'mandatoryL2', 'periodMonths', 'regulation']
 
+/** decision 枚举 → 中文标签(knowledge 结论卡与流式卡共用;与筑基侧
+ *  6c196a9e 同源,流式卡从模块级取,未到 value 时不显示徽标)。 */
+export const DECISION_LABELS: Record<string, string> = {
+  mandatory: '属于强制检定', not_mandatory: '不属于强制检定',
+  answered: '已答复', supported: '具备资质', not_supported: '不在承接范围',
+  uncertain: '无法确定',
+}
+
 function instrumentFields(record: any, labels: Record<string, string>) {
   return INSTRUMENT_KEYS.map((key) => {
     const value = record?.[key]
@@ -70,11 +78,6 @@ export function metrologyPresentation(msg: any, labels: Record<string, string> =
       const refs = Array.isArray(item.chunk_refs) ? item.chunk_refs.filter((n: any) => Number.isInteger(n) && n > 0 && n <= (art.sources?.chunks?.length || 0)) : []
       return `${item.text || ''} ${refs.map((n: number) => `[片段:${n}]`).join(' ')}`.trim()
     }).filter(Boolean)
-    const DECISION_LABELS: Record<string, string> = {
-      mandatory: '属于强制检定', not_mandatory: '不属于强制检定',
-      answered: '已答复', supported: '具备资质', not_supported: '不在承接范围',
-      uncertain: '无法确定',
-    }
     return { kind: 'knowledge', title: art.scenario || '知识问答',
       decision: DECISION_LABELS[answer.decision] || answer.decision,
       answer: [answer.conclusion, evidence.length ? `**依据**\n\n${evidence.map((text: string) => `- ${text}`).join('\n')}` : (answer.evidence_gap ? `**依据缺口**\n\n${answer.evidence_gap}` : ''),

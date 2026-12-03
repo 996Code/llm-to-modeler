@@ -65,9 +65,14 @@ class FakeCtx:
         self.session_state = mem or FakeMem()
         self.conv_id = "conv-test"
         self.emitted = []
+        self.traces = []
 
     def emit(self, event, *args):
         self.emitted.append((event, args))
+
+    def trace(self, stage, title="", status="info", duration_ms=None, detail=None):
+        self.traces.append({"stage": stage, "title": title, "status": status,
+                            "duration_ms": duration_ms, "detail": detail})
 
 
 @pytest.fixture(autouse=True)
@@ -936,8 +941,15 @@ def test_conclude_prompts_render_golden():
     assert 'decision 必须是 answered(资料能给出耗时/工作日) 或 uncertain(资料不足以回答) 之一' in p2
 
     from domains.knowledge_graph.retrieval import _prompt_loader as kg_loader
+    # 2026-11-28 判定收窄后模板改版(与筑基侧 f1c0e15f 同源):kb_names
+    # (跨库如实标注)+relevant 字段;旧 kwarg kb_name 仍兼容渲染(默认回落)
     p3 = kg_loader().render(
         'knowledge_graph', 'sufficiency',
         query='压力表', kb_name='强检目录', preview='- 〔doc〕片段')
-    expected_head = chr(10).join(["问题:压力表", "知识库「强检目录」检索到以下片段:", "- 〔doc〕片段"])
+    assert p3.startswith("问题:压力表\n知识库(跨库合并:强检目录)检索到以下片段(按相关度排序):\n- 〔doc〕片段")
+    assert '"relevant": true/false' in p3
     assert '"sufficient": true/false' in p3
+    p4 = kg_loader().render(
+        'knowledge_graph', 'sufficiency',
+        query='压力表', kb_names='库一、库二', preview='- 〔doc〕片段')
+    assert "知识库(跨库合并:库一、库二)" in p4

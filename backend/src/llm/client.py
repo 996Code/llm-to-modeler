@@ -150,6 +150,15 @@ _CHAT_CACHE_STAGES = frozenset({
     "web_search.query",  # 搜索词规划(temp=0 确定性,复访零调用)
 })
 
+# json_object 模式的强制 JSON system 指令(chat_json 追加;流式结构化
+# 输出如强检结论卡打字机同款复用,保证两条路模型行为一致)。原内联于
+# chat_json,提常量供流式路共享——两处文案必须同步,抽常量防漂移。
+# (与筑基侧 6c196a9e 同源)
+JSON_ONLY_SYSTEM = (
+    "重要：你必须只输出有效的 JSON，不要输出任何其他内容。"
+    "不要输出思考过程、解释或 markdown 代码块。直接输出 JSON。"
+)
+
 
 def _stage_cacheable(stage: Optional[str]) -> bool:
     """该 stage 的 chat 结果是否可缓存(白名单 + 全局开关)。"""
@@ -782,6 +791,233 @@ class LLMClient:
             logger.error(f"LLM chat failed: {e}")
             raise  # 重新抛出，让上层决定降级策略（不在此吞异常）
 
+    def chat_stream(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        conv_id: Optional[str] = None,
+        stage: Optional[str] = None,
+        model: Optional[str] = None,
+        response_format: Optional[Dict[str, Any]] = None,
+    ):
+        """流式对话请求：生成器逐段 yield 文本增量（打字机效果）。
+
+        与 chat() 同款限速/调用日志（单端点直调，本仓无备用链），差异：
+        - 不走 chat 缓存——流式调用方是生成类大输出（kg.answer 本就
+          永不在缓存白名单），缓存语义不成立；
+        - usage 取流末 chunk（stream_options.include_usage；网关不支持
+          时 usage=None，日志如实记 None）；
+        - 流中途失败不上抛重试（已 yield 的增量无法撤回）——直接上抛，
+          调用方（retrieval._answer_llm）降级回同步 chat()（同步路自带
+          钳制/429 处理）。
+
+        Qwen3 推理模型：thinking_off 参数与 chat() 同款注入；若极端
+        情况下 content 全空而 reasoning_content 有值（finish=length
+        思考没收住），增量已无法重放——yield 空、由调用方降级同步重取。
+
+        - response_format（与筑基侧 6c196a9e 同源,2026-12-03）：可传
+          {"type": "json_object"} 流式请求结构化输出（强检结论卡打字机
+          用）。create 阶段网关报 response_format/json_object 不支持时，
+          同端点去参重试一次——与 stream_options 去参重试同款思路；
+          纯文本流产出仍能靠调用方末尾的 JSON 提取兜底。
+        """
+        start_time = time.time()
+        temp = self.config.temperature if temperature is None else temperature
+        tokens = self.config.max_tokens if max_tokens is None else max_tokens
+        _est = estimate_tokens("".join(
+            m.get("content") if isinstance(m.get("content"), str) else ""
+            for m in messages)) + 200
+        _rate_wait = get_rate_limiter().acquire(_est)
+        use_model = model or None
+        messages_chars = sum(len(m.get("content") or "") for m in messages)
+
+        endpoint_cfg = self._resolve_endpoint()
+        # 未配置前置闸(_completion 同款文案):给用户可行动的报错
+        if endpoint_cfg is None or not (getattr(endpoint_cfg[0], "base_url", "") or "").strip():
+            raise RuntimeError(
+                "LLM 供应商未配置:请在管理端「插件管理 → 模型供应商」"
+                "维护主端点(base_url/api_key/model)并保存,保存即热生效;"
+                "配置完成前的对话与抽取请求无法处理。")
+        cfg, price_in, price_out = endpoint_cfg
+        for field in ("base_url", "model"):
+            if not (getattr(cfg, field, "") or "").strip():
+                raise RuntimeError(
+                    f"LLM 供应商 primary 缺少 {field}:"
+                    "请在管理端「插件管理 → 模型供应商」补全配置")
+        client = self._client_for(cfg)
+        endpoint = f"{cfg.base_url}/chat/completions"
+        # 模型未显式传参时按端点解析(供应商页配置),qwen3 关思考同款注入
+        create_kwargs: Dict[str, Any] = {
+            "model": use_model or cfg.model,
+            "messages": messages,
+            "temperature": temp,
+            "max_tokens": tokens,
+        }
+        if response_format is not None:
+            create_kwargs["response_format"] = response_format
+        create_kwargs.update(self._thinking_off_kwargs(create_kwargs.get("model")))
+
+        stream = None
+        try:
+            stream = client.chat.completions.create(
+                stream=True, stream_options={"include_usage": True}, **create_kwargs)
+        except Exception as e:  # noqa: BLE001
+            # max_tokens 超网关上限:同步路(_retry_with_clamped_max_tokens)
+            # 同款钳制——400 文案带合法区间时截到上限重试流式一次
+            # (流式版不直接复用该 helper:它固定非流式 create)
+            m = self._MAX_TOKENS_RANGE_RE.search(str(e))
+            if m:
+                upper = int(m.group(2))
+                current = int(create_kwargs.get("max_tokens") or 0)
+                if 0 < upper < current:
+                    try:
+                        kw2 = {**create_kwargs, "max_tokens": upper}
+                        stream = client.chat.completions.create(
+                            stream=True, stream_options={"include_usage": True}, **kw2)
+                        create_kwargs = kw2
+                        logger.warning(
+                            "chat_stream max_tokens=%d 超网关上限(合法区间 [%s, %d]),已截到 %d",
+                            current, m.group(1), upper, upper)
+                    except Exception as e2:  # noqa: BLE001
+                        e = e2
+            if stream is None:
+                # stream_options 不被网关接受时去参重试一次(部分网关)
+                if "stream_options" in str(e) or "include_usage" in str(e):
+                    try:
+                        stream = client.chat.completions.create(stream=True, **create_kwargs)
+                    except Exception as e2:  # noqa: BLE001
+                        e = e2
+            if stream is None:
+                # response_format 不被网关接受时去参重试一次(与筑基侧
+                # 6c196a9e 同源,强检结论卡流式 JSON 用):纯文本流产出靠
+                # 调用方末尾 JSON 提取兜底,请求本身不能失败
+                if response_format is not None and (
+                    "response_format" in str(e)
+                    or "json_object" in str(e)
+                    or "json_schema" in str(e)
+                ):
+                    try:
+                        kw_no_rf = {k: v for k, v in create_kwargs.items()
+                                    if k != "response_format"}
+                        stream = client.chat.completions.create(
+                            stream=True, stream_options={"include_usage": True}, **kw_no_rf)
+                        create_kwargs = kw_no_rf
+                        logger.warning(
+                            "chat_stream response_format 被网关拒绝,已去参纯文本流重试: %s", e)
+                    except Exception as e2:  # noqa: BLE001
+                        e = e2
+            if stream is None:
+                if is_rate_limit_error(e):
+                    get_rate_limiter().on_rate_limited()
+                # 失败留痕(role+实际模型标注)后原样上抛——无备用可切
+                self._log_call(
+                    endpoint=endpoint,
+                    request_data={
+                        "messages_count": len(messages),
+                        "messages_chars": messages_chars,
+                        **{k: v for k, v in create_kwargs.items() if k != "messages"},
+                        "provider": "primary",
+                        "stream": True,
+                        **({"messages": _sanitize_messages_for_log(messages)} if self._log_full else {}),
+                    },
+                    response_data=None,
+                    status_code=429 if is_rate_limit_error(e) else 500,
+                    duration_ms=0,
+                    error_message=str(e),
+                    conv_id=conv_id, stage=stage)
+                logger.error(f"LLM chat_stream failed: {e}")
+                raise
+
+        parts: List[str] = []
+        reasoning_parts: List[str] = []
+        usage = None
+        finish_reason = None
+        try:
+            for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage = chunk.usage
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                ch = choices[0]
+                if getattr(ch, "finish_reason", None):
+                    finish_reason = ch.finish_reason
+                delta = getattr(ch, "delta", None)
+                if delta is None:
+                    continue
+                piece = getattr(delta, "content", None)
+                if piece:
+                    parts.append(piece)
+                    yield piece
+                rpiece = getattr(delta, "reasoning_content", None)
+                if rpiece:
+                    reasoning_parts.append(rpiece)
+        except Exception as e:  # noqa: BLE001
+            duration_ms = int((time.time() - start_time) * 1000)
+            self._log_call(
+                endpoint=endpoint,
+                request_data={
+                    "messages_count": len(messages),
+                    "messages_chars": messages_chars,
+                    **{k: v for k, v in create_kwargs.items() if k != "messages"},
+                    "provider": "primary",
+                    "stream": True,
+                    **({"messages": _sanitize_messages_for_log(messages)} if self._log_full else {}),
+                },
+                response_data={"content": _redact_for_log("".join(parts))[:500], "usage": None},
+                status_code=500,
+                duration_ms=duration_ms,
+                error_message=f"流中途失败(已产出{len(parts)}段): {e}",
+                conv_id=conv_id,
+                stage=stage,
+            )
+            raise
+        # 流正常结束:content 空且 reasoning 有值(极端 finish=length)时,
+        # 增量无法重放 reasoning——记日志由调用方降级同步重取
+        result = "".join(parts)
+        if not result and reasoning_parts:
+            logger.warning(
+                "chat_stream content 空(reasoning %d 字),调用方应降级同步",
+                len("".join(reasoning_parts)))
+        # 成功即清 429 退避闸门;带真实 usage 时顺带校准 TPM 估算系数
+        get_rate_limiter().on_success(
+            usage=usage.model_dump() if usage else None, est_tokens=_est)
+        # 成本与真实模型入日志 meta(_completion 同款口径)
+        usage_dict = usage.model_dump() if usage else None
+        cost_yuan = None
+        if usage_dict and (price_in or price_out):
+            cost_yuan = round(
+                (usage_dict.get("prompt_tokens", 0) * (price_in or 0)
+                 + usage_dict.get("completion_tokens", 0) * (price_out or 0))
+                / 1000.0, 6)
+        meta = {"provider": "primary", "model": create_kwargs.get("model")}
+        if cost_yuan is not None:
+            meta["costYuan"] = cost_yuan
+        duration_ms = int((time.time() - start_time) * 1000)
+        self._log_call(
+            endpoint=endpoint,
+            request_data={
+                "messages_count": len(messages),
+                "messages_chars": messages_chars,
+                **{k: v for k, v in create_kwargs.items() if k != "messages"},
+                "stream": True,
+                **({"messages": _sanitize_messages_for_log(messages)} if self._log_full else {}),
+                **meta,
+            },
+            response_data={
+                "content": _redact_for_log(result) if self._log_full else _redact_for_log(result[:500]),
+                "finish_reason": finish_reason,
+                "usage": usage_dict,
+                "streamed": True,
+                **({"rateLimitWaitMs": int(_rate_wait * 1000)} if _rate_wait > 0.5 else {}),
+            },
+            status_code=200,
+            duration_ms=duration_ms,
+            conv_id=conv_id,
+            stage=stage,
+        )
+
     def chat_json(
         self,
         messages: List[Dict[str, Any]],
@@ -825,13 +1061,7 @@ class LLMClient:
         if not has_images:
             # 纯文本场景才追加 system 指令：强制模型只输出 JSON
             # 这条指令对"不守规矩"的模型很关键，否则它可能输出"好的，这是结果：{...}"
-            guided_messages.append({
-                "role": "system",
-                "content": (
-                    "重要：你必须只输出有效的 JSON，不要输出任何其他内容。"
-                    "不要输出思考过程、解释或 markdown 代码块。直接输出 JSON。"
-                ),
-            })
+            guided_messages.append({"role": "system", "content": JSON_ONLY_SYSTEM})
 
         # chat 缓存(2026-11 降频):chat_json 是小任务主力出口(路由/抽取/
         # 判定全走这里),白名单 stage 在出站前查缓存——命中零出站零等待。
@@ -1011,7 +1241,10 @@ class LLMClient:
                 request_data={
                     "stage": stage or "embeddings", "count": len(texts),
                     "chars": sum(len(t) for t in texts),
-                    "mode": mode, "cache_hit": True},
+                    "mode": mode, "cache_hit": True,
+                    # 文本预览(与筑基侧 dfe0e9d3 同源):链路行可读——
+                    # "向量化了什么"一眼可见
+                    "text": _redact_for_log(texts[0][:80]) if texts else ""},
                 response_data={"count": len(hit),
                                "dim": len(hit[0]) if hit else 0},
                 status_code=None, duration_ms=0, conv_id=conv_id)
@@ -1048,6 +1281,9 @@ class LLMClient:
                     "stage": stage or "embeddings", "count": len(texts),
                     "chars": sum(len(t) for t in texts),
                     "backend": "local", "mode": mode,
+                    # 文本预览(与筑基侧 dfe0e9d3 同源):链路行可读——
+                    # "向量化了什么"一眼可见
+                    "text": _redact_for_log(texts[0][:80]) if texts else "",
                 },
                 response_data={"count": len(vectors), "dim": len(vectors[0]) if vectors else 0},
                 status_code=None,

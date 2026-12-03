@@ -17,7 +17,7 @@ import { defineStore } from 'pinia'
 // computed：声明懒计算的派生值（类似 Java getter，但带缓存；依赖不变时不重算）
 import { ref, computed } from 'vue'
 // 仅导入类型（编译期检查，运行时不打包）
-import type { ClarificationOption, ClarificationQuestion, Conversation, FormConfig, Message } from '../types'
+import type { ClarificationOption, ClarificationQuestion, Conversation, FormConfig, Message, StreamingConclusionState } from '../types'
 // 统一消费普通发送、追问恢复与继续生成返回的结果契约
 import { applyConversationResult } from './conversationResult'
 import * as api from '../services/api'
@@ -110,6 +110,38 @@ export const useConversationStore = defineStore('conversation', () => {
   const stageMessage = ref('')                          // 当前阶段的提示文案（如"正在生成..."）
   const currentStage = ref('')                          // 当前阶段标识（如 "generate"）
   const pipelineSteps = ref<any[]>([])                  // 动态 pipeline 步骤定义（由后端推送）
+  // 回答增量缓冲(打字机):kg.answer 流式 delta 累积,渐进渲染;
+  // result 到达后清空(权威答案随 result 落 messages,渲染以它为准)
+  const streamingAnswer = ref('')
+
+  // 结论卡增量缓冲(与筑基侧 6c196a9e 同源,2026-12-03 强检/检测耗时/
+  // 资质结论流式):conclusion_delta 字段级事件合并到这里,ChatPanel 渲染
+  // 流式结论卡;result 到达后清空(权威结论卡随 result 落 messages,渲染
+  // 以它为准)
+  const streamingConclusion = ref<StreamingConclusionState | null>(null)
+
+  /** 按 field 合并一条 conclusion_delta 事件(展示层尽力,result 为准)。 */
+  function applyConclusionDelta(data: Record<string, any>) {
+    if (!data?.field) return
+    if (!streamingConclusion.value) {
+      streamingConclusion.value = { conclusion: '', evidence: [], suggestion: '' }
+    }
+    const s = streamingConclusion.value
+    if (data.field === 'decision' && typeof data.value === 'string') {
+      s.decision = data.value
+    } else if (data.field === 'conclusion' && typeof data.delta === 'string') {
+      s.conclusion += data.delta
+    } else if (data.field === 'suggestion' && typeof data.delta === 'string') {
+      s.suggestion += data.delta
+    } else if (data.field === 'evidence_item' && data.item && typeof data.item === 'object') {
+      const idx = typeof data.index === 'number' ? data.index : s.evidence.length
+      s.evidence[idx] = { text: String(data.item.text ?? ''), chunk_refs: data.item.chunk_refs }
+    }
+  }
+
+  function clearStreamingConclusion() {
+    streamingConclusion.value = null
+  }
 
   // ---------------- 派生状态（Computed / getter）----------------
 
@@ -304,6 +336,8 @@ export const useConversationStore = defineStore('conversation', () => {
     stageMessage.value = '正在理解您的意图...'
     currentStage.value = ''
     pipelineSteps.value = []
+    streamingAnswer.value = ''  // 重置打字机缓冲
+    clearStreamingConclusion()  // 重置结论卡流式缓冲
 
     try {
       // 独立模式首问由 result 回传 id；嵌入模式预创建以绑定 contextKey。
@@ -352,6 +386,17 @@ export const useConversationStore = defineStore('conversation', () => {
           // 接收后端发送的 pipeline 定义
           pipelineSteps.value = steps
         },
+        // 回答增量(打字机):累积渲染;result 到达后清空(以 result 为准)
+        onAnswerDelta: (delta) => {
+          if (isStale() || !delta) return
+          streamingAnswer.value += delta
+        },
+        // 结论卡增量(与筑基侧 6c196a9e 同源,强检/检测耗时/资质流式):
+        // 字段级事件合并;result 到达后清空(权威结论卡随 result 落 messages)
+        onConclusionDelta: (data) => {
+          if (isStale()) return
+          applyConclusionDelta(data)
+        },
           // 统一消费结果契约：普通发送与恢复路径共用同一套分流和字段映射
           onResult: (result) => {
             // 懒创建采纳:首条消息不带 id 发出的会话在此拿到后端回传的新 id,
@@ -372,6 +417,8 @@ export const useConversationStore = defineStore('conversation', () => {
             baselineConfig.value = resultState.baselineConfig
             stageMessage.value = ''
             currentStage.value = ''
+            streamingAnswer.value = ''  // 权威答案已随 result 落地
+            clearStreamingConclusion()  // 权威结论卡已随 result 落地
             loadConversations()
           },
         // 出错回调：插入诊断卡消息(P2#15——失败可定位环节+可查链路+可重试,
@@ -386,12 +433,16 @@ export const useConversationStore = defineStore('conversation', () => {
           })
           stageMessage.value = ''
           currentStage.value = ''
+          streamingAnswer.value = ''
+          clearStreamingConclusion()
         },
         // 流结束回调
         onDone: () => {
           if (isStale()) return
           stageMessage.value = ''
           currentStage.value = ''
+          streamingAnswer.value = ''
+          clearStreamingConclusion()
         },
       }, clarifyAnswers, imageBase64, (() => {
         // 联网搜索开关并入 pack_params.web_search(嵌入模式与宿主参数
@@ -419,6 +470,8 @@ export const useConversationStore = defineStore('conversation', () => {
         kind: 'error-diag',
         errorCategory: classifyError(e.message || ''),
       })
+      streamingAnswer.value = ''
+      clearStreamingConclusion()
     } finally {
       if (activeRequest === request) clearActiveRequest()
     }
@@ -457,6 +510,18 @@ export const useConversationStore = defineStore('conversation', () => {
           if (isStale()) return
           pipelineSteps.value = steps
         },
+        // 打字机:续答路此前漏注册 onAnswerDelta(历史缺口,普通发送有而
+        // 续答没有,表现为恢复流期间正文不渐进;与筑基侧 6c196a9e 同源)
+        // ——与本轮新增的结论卡增量一起补齐,两路与 sendMessage 同款
+        // 合并/清空语义
+        onAnswerDelta: (delta) => {
+          if (isStale() || !delta) return
+          streamingAnswer.value += delta
+        },
+        onConclusionDelta: (data) => {
+          if (isStale()) return
+          applyConclusionDelta(data)
+        },
         onResult: (result) => {
           if (isStale()) return
           const resultState = {
@@ -469,6 +534,8 @@ export const useConversationStore = defineStore('conversation', () => {
           baselineConfig.value = resultState.baselineConfig
           stageMessage.value = ''
           currentStage.value = ''
+          streamingAnswer.value = ''
+          clearStreamingConclusion()
           // 续答完成:清挂起标记(会话末尾不再悬空)
           if (currentConversation.value) {
             currentConversation.value.pendingResume = false
@@ -485,11 +552,15 @@ export const useConversationStore = defineStore('conversation', () => {
           })
           stageMessage.value = ''
           currentStage.value = ''
+          streamingAnswer.value = ''
+          clearStreamingConclusion()
         },
         onDone: () => {
           if (isStale()) return
           stageMessage.value = ''
           currentStage.value = ''
+          streamingAnswer.value = ''
+          clearStreamingConclusion()
         },
       })
     } catch (e: any) {
@@ -524,6 +595,8 @@ export const useConversationStore = defineStore('conversation', () => {
     currentStage,
     hostLinkError,
     pipelineSteps,
+    streamingAnswer,
+    streamingConclusion,
     pendingClarification,
     isEmbedded,
     currentConfigFieldCount,
