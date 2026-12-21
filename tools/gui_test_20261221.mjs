@@ -182,20 +182,20 @@ try {
     `追问卡 ${clarifyCards} 个 | ${clarifyText.slice(-160).replace(/\n/g, ' | ')}`)
 
   // ── T4b 补槽恢复:在同一轮里回答追问 ──────────────────────
+  // 点选项后前端会**自动带上该值发问**并进入流式(2026-12-22 实测:
+  // 点 BJ2026 → textarea 变 disabled、发送按钮 disabled、3 秒后直接出
+  // metrology_progress 业务卡)。所以不能再往输入框 fill 再点发送——
+  // 流式期间输入框是 disabled,fill 会等到 30s 超时(第 4 轮脚本异常
+  // 的根因)。改为:点选项 → 直接等流式落定 → 断言业务卡。
   const opt = page.locator('.clarification-option').first()
   if (await opt.count() >= 1) {
     await opt.click()
-    await page.waitForTimeout(600)
-    const box2 = page.locator('textarea').first()
-    await box2.fill('BJ2026')
-    const s2 = page.getByRole('button', { name: /发送|send/i })
-    if (await s2.count() >= 1) await s2.first().click()
-    else await box2.press('Enter')
-    await waitSettled(page)
+    const settled4b = await waitSettled(page)
     const t4b = await shot(page, 'chat_clarify_answered')
     const caText = await page.locator('body').innerText()
     check('T4b 补槽后出业务结果卡',
-      caText.includes('BJ2026') && (caText.includes('检测中') || caText.includes('已完成')),
+      settled4b && caText.includes('BJ2026')
+        && (caText.includes('检测中') || caText.includes('已完成')),
       caText.slice(-200).replace(/\n/g, ' | '))
   } else {
     check('T4b 补槽后出业务结果卡', false, '追问卡无可选项(输入框式追问),改用 API 覆盖')
