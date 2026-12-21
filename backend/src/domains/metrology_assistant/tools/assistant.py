@@ -451,7 +451,17 @@ def normalize_required_slot(required, merged):
 
 
 def _linearize_chunks(chunks):
-    return '\n\n'.join(f"[片段:{i}] {(c.get('text') or '').strip()[:600]}" for i, c in enumerate(chunks, 1))
+    # 截断上限与 KG 回答路同源(单一事实源):600 旧口径会把 >600 字的
+    # 证据块腰斩——强检目录整表块 2735 字,"压力表"在 1136 位,判定路
+    # 永远看不到 → uncertain(2026-11-19 线上实测,外部文件库常规
+    # 1200 字块同受累)。跨域 import 按本文件惯例函数级走。
+    from domains.knowledge_graph.retrieval import allocate_evidence_caps
+
+    caps = allocate_evidence_caps(chunks)
+    return '\n\n'.join(
+        f"[片段:{i}] {(c.get('text') or '').strip()[:cap]}"
+        for i, (c, cap) in enumerate(zip(chunks, caps), 1)
+    )
 
 
 def _conclude_call(llm, prompt, conv_id):
