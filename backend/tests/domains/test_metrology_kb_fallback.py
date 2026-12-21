@@ -1161,3 +1161,163 @@ def test_standalone_kept_when_context_duplicates_slot_value():
                                    '_context': {'instrument': '压力表'}},
                                   'conv-dup', {'warehouse::fee': fee_cap})
     assert extracted.get('standalone') == '压力表检测费多少钱，检定要多久', '同值重复不得误判拼接'
+
+
+# ── 上游 11-17/11-18 补同步项的行为契约 ────────────────────────
+# 三项:①进行中 flow 锚定行进选择 prompt(指代取值优先级);
+#      ②零槽沿用例外(必填槽值来自上轮结果回填的 _context 客观事实);
+#      ③结果回填值级兜底(列名不认得的英文契约/任意 MCP 命名)。
+
+def test_select_anchors_followup_to_active_flow(monkeypatch):
+    """进行中 flow 锚定(2026-11-17):长会话里各场景槽位并存,指代式追问
+    的 standalone 改写此前会锚到历史场景的旧对象。选择 prompt 现携带
+    进行中 flow 的场景与槽位,并给出指代取值优先级。"""
+    seen = {}
+
+    def multi(app, kbs, query, **kwargs):
+        seen.update(query=query)
+        return multi_result()
+
+    tool, _ = setup_tool(monkeypatch, multi=multi)
+    monkeypatch.setattr(
+        tool, '_load_flow',
+        lambda ctx: {'scenario': 'warehouse::stock',
+                     'slots': {'purpose': '内部校准', 'instrument': '压力表'},
+                     'flowRevision': 3})
+    llm = _StageLLM(select={'scenario': 'other',
+                             'standalone': '压力表用于内部校准是否属于强制检定'})
+    ctx = context(llm)
+    ctx.trace = lambda *a, **k: None
+    ctx.session_state.set('capability_slots',
+                          {'warehouse::stock': {'purpose': '内部校准',
+                                                'instrument': '压力表'}})
+    tool.execute({'user_input': '那如果只是我们内部校准用的呢'}, ctx)
+    select_prompt = next(p for s, p in llm.prompts if s == 'assistant.select')
+    assert '进行中的能力' in select_prompt and 'warehouse::stock' in select_prompt
+    assert '压力表' in select_prompt, 'flow 槽位应进选择 prompt 作指代锚点'
+    assert '不得把其他能力背景里的' in select_prompt, '指代取值优先级规则应进 prompt'
+    assert '不得仅因句中出现其他能力也接受的值' in select_prompt, '换值延续问句场景沿用规则应进 prompt'
+
+
+def test_select_prompt_without_flow_has_no_anchor_line(monkeypatch):
+    """无进行中 flow(首轮/flow 已结束)→ 选择 prompt 不出现锚定行。"""
+    def multi(app, kbs, query, **kwargs):
+        return multi_result()
+
+    tool, _ = setup_tool(monkeypatch, multi=multi)
+    llm = _StageLLM(select={'scenario': 'other'})
+    ctx = context(llm)
+    ctx.trace = lambda *a, **k: None
+    ctx.session_state.set('capability_slots',
+                          {'warehouse::stock': {'instrument': '压力表'}})
+    tool.execute({'user_input': '量子力学的测不准原理是什么'}, ctx)
+    select_prompt = next(p for s, p in llm.prompts if s == 'assistant.select')
+    assert '进行中的能力' not in select_prompt
+    assert '不得把其他能力背景里的' not in select_prompt
+
+
+def test_zero_slot_required_inherits_from_result_context(monkeypatch):
+    """零槽沿用例外(2026-11-18):必填槽的背景值来自上轮结果回填
+    (_context 记录的客观事实)时允许沿用——"那它多久检定一次"零槽应
+    沿用 _context 里的器具名直接查询,不再追问。"""
+    from domains.chatbi import datasources, runtime as bi_runtime
+    seen = {}
+
+    def controlled(app, ds, tool, params, **kwargs):
+        seen.update(params=params)
+        return ControlledResult(
+            ok=True, status='ok', data={'columns': ['检校周期'], 'rows': [['12 个月']]})
+
+    fee_cap = {'label': '价目查询', 'intent': '查检测费与周期', 'required': {},
+               'action': {'kind': 'chatbi', 'server': 'warehouse', 'tool': 'fee',
+                          'datasource_id': 'ds-stock', 'card': '_table_card',
+                          'input_schema': {'type': 'object', 'properties': {
+                              'name': {'type': 'string', 'title': '器具名称'}},
+                              'required': ['name']},
+                          'params': {'name': 'name'}}}
+    monkeypatch.setattr(mta, '_runtime_scenarios',
+                        lambda *a, **k: {'warehouse::fee': fee_cap})
+    monkeypatch.setattr(bi_runtime, 'get_pack_db', lambda: object())
+    monkeypatch.setattr(datasources, 'get_datasource',
+                        lambda db, ds: SimpleNamespace(host='warehouse', database='',
+                                                       is_active=True, db_type='mcp'))
+    monkeypatch.setattr('domains.chatbi.controlled.execute_controlled', controlled)
+    tool = mta.MetrologyAssistantTool(object())
+    ctx = context(LLM(extract={'scenario': 'warehouse::fee'}))  # 本轮零槽
+    ctx.trace = lambda *a, **k: None
+    ctx.session_state.set('capability_slots',
+                          {'warehouse::fee': {'name': '压力变送器'},
+                           '_context': {'instrument': '压力变送器'}})
+    result = tool.execute({'user_input': '那它多久检定一次？'}, ctx)
+    assert seen.get('params', {}).get('name') == '压力变送器', (
+        f'_context 同值的必填槽应沿用: {seen.get("params")}')
+    assert result.ask is None, '零槽+_context 同值不得追问'
+
+
+def test_zero_slot_required_not_inherited_without_context(monkeypatch):
+    """零槽沿用安全边保持:必填槽的背景值不在 _context(用户输入的查询
+    条件,如单号)时照旧不沿用——必须追问,不得拿旧单号直查。"""
+    from domains.chatbi import datasources, runtime as bi_runtime
+    seen = {}
+
+    def controlled(app, ds, tool, params, **kwargs):
+        seen.update(params=params)
+        return ControlledResult(
+            ok=True, status='ok', data={'columns': ['状态'], 'rows': [['检测中']]})
+
+    progress_cap = {'label': '进度查询', 'intent': '查办理进度', 'required': {},
+                    'action': {'kind': 'chatbi', 'server': 'warehouse', 'tool': 'progress',
+                               'datasource_id': 'ds-stock', 'card': '_table_card',
+                               'input_schema': {'type': 'object', 'properties': {
+                                   'order_no': {'type': 'string', 'title': '委托单号'}},
+                                   'required': ['order_no']},
+                               'params': {'order_no': 'order_no'}}}
+    monkeypatch.setattr(mta, '_runtime_scenarios',
+                        lambda *a, **k: {'warehouse::progress': progress_cap})
+    monkeypatch.setattr(bi_runtime, 'get_pack_db', lambda: object())
+    monkeypatch.setattr(datasources, 'get_datasource',
+                        lambda db, ds: SimpleNamespace(host='warehouse', database='',
+                                                       is_active=True, db_type='mcp'))
+    monkeypatch.setattr('domains.chatbi.controlled.execute_controlled', controlled)
+    tool = mta.MetrologyAssistantTool(object())
+    ctx = context(LLM(extract={'scenario': 'warehouse::progress'}))  # 零槽
+    ctx.trace = lambda *a, **k: None
+    ctx.session_state.set('capability_slots',
+                          {'warehouse::progress': {'order_no': 'BJ2026'},
+                           '_context': {'instrument': '数字压力计'}})
+    result = tool.execute({'user_input': '帮我查一下办理进度'}, ctx)
+    assert not seen, f'无单号不得沿用旧单号直查: {seen}'
+    assert result.ask is not None, '必填缺失应追问'
+
+
+def test_result_context_backfill_by_value_for_english_contract(monkeypatch):
+    """值级回填兜底(2026-11-18):英文契约列不认字段名,本轮查询槽值
+    出现在结果首行即回填 _context——供零槽指代("那它…")做锚点。"""
+    from domains.chatbi import datasources, runtime as bi_runtime
+
+    def controlled(app, ds, tool, params, **kwargs):
+        return ControlledResult(
+            ok=True, status='ok',
+            data={'columns': ['name', 'fee_yuan'], 'rows': [[params.get('name'), 500]]})
+
+    fee_cap = {'label': '价目查询', 'intent': '查检测费', 'required': {},
+               'action': {'kind': 'chatbi', 'server': 'warehouse', 'tool': 'fee',
+                          'datasource_id': 'ds-stock', 'card': '_table_card',
+                          'input_schema': {'type': 'object', 'properties': {
+                              'name': {'type': 'string', 'title': '器具名称'}},
+                              'required': ['name']},
+                          'params': {'name': 'name'}}}
+    monkeypatch.setattr(mta, '_runtime_scenarios',
+                        lambda *a, **k: {'warehouse::fee': fee_cap})
+    monkeypatch.setattr(bi_runtime, 'get_pack_db', lambda: object())
+    monkeypatch.setattr(datasources, 'get_datasource',
+                        lambda db, ds: SimpleNamespace(host='warehouse', database='',
+                                                       is_active=True, db_type='mcp'))
+    monkeypatch.setattr('domains.chatbi.controlled.execute_controlled', controlled)
+    tool = mta.MetrologyAssistantTool(object())
+    ctx = context(LLM(extract={'scenario': 'warehouse::fee', 'name': '压力变送器'}))
+    ctx.trace = lambda *a, **k: None
+    tool.execute({'user_input': '压力变送器的检测费是多少'}, ctx)
+    slots = ctx.session_state.get('capability_slots') or {}
+    assert slots.get('_context', {}).get('instrument') == '压力变送器', (
+        f'查询值出现在结果首行应回填 _context: {slots.get("_context")}')

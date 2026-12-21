@@ -144,21 +144,48 @@ class TestStructuralSparseFilter:
         assert captured["pages"] == [0]
 
     def test_dense_text_page_never_candidate(self, monkeypatch):
-        """正常文字页无论结构如何都不进 OCR(快路径)。"""
+        """文字层足够长(≥稀疏阈值)的页不进 OCR(快路径)。
+
+        阈值口径说明(2026-12-11 同步筑基AI):短文字层阈值 10→50——水印
+        戳扫描件的文字层被烙进每页固定短水印(18 字),原阈值 10 恰好放行
+        → 只导入水印。50 之后,**短文字层 + 整页大图覆盖**的页会进 OCR
+        候选(真扫描页送 OCR 取正文),只有文字层足够长的页才走快路径。
+        本用例的文字层须长于阈值,否则断言的前提不成立。
+        """
         called = []
         monkeypatch.setattr(doc_parser, "_ocr_fill_pages",
                             lambda *a, **k: called.append(a) or a[1])
-        parse_to_text("doc.pdf", _image_page_pdf("Hello dense text layer page"))
+        dense = ("Hello dense text layer page with a full sentence of real "
+                 "content so that it is longer than the sparse threshold")
+        parse_to_text("doc.pdf", _image_page_pdf(dense))
         assert not called
+
+    def test_short_text_page_with_full_image_goes_ocr(self, monkeypatch):
+        """短文字层 + 整页大图覆盖 → OCR 候选(水印戳扫描件的拦截路径)。
+
+        与上一条互为对照:文字层短(<50 字)且整页是图 = 页面图像有正文但
+        文字层只有水印/少量残留,必须送 OCR 重识别,否则导入产物=水印块。
+        """
+        captured = {}
+        monkeypatch.setattr(doc_parser, "_ocr_fill_pages",
+                            lambda data, texts, pages, **kwargs:
+                            captured.setdefault("pages", pages) or texts)
+        parse_to_text("doc.pdf", _image_page_pdf("Hi"))
+        assert captured["pages"] == [0]
 
 
 class TestWatermarkScanWarning:
 
     def test_watermark_scan_doc_warns(self, monkeypatch, caplog):
-        """整册短文字层且 OCR 无补充:任务日志告警疑似水印扫描件。"""
+        """整册短文字层且 OCR 无补充:任务日志告警疑似水印扫描件。
+
+        页面文本各不相同(非全册重复行)——重复行剥离器(全册同一水印行
+        会被剥掉,剥完页变空 → 走 OCR 候选)不介入,本用例专测"短文字层
+        + OCR 无补充"的文档级告警。
+        """
         monkeypatch.setattr(doc_parser, "_ocr_fill_pages",
                             lambda data, texts, pages, **kwargs: texts)
-        _fake_pdf(monkeypatch, ["出版社水印文字"] * 5)
+        _fake_pdf(monkeypatch, [f"出版社水印文字{i}" for i in range(5)])
         with caplog.at_level(logging.WARNING, logger="sdk.doc_parser"):
             parse_to_text("doc.pdf", b"fake", stats={})  # stats 必传:告警依赖 ocrFilled
         assert "疑似整册扫描件" in caplog.text

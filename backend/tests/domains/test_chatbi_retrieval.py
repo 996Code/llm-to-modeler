@@ -173,7 +173,8 @@ class FakeSdkVector:
         return {k for k, v in self.rows.get(scope, {}).items()
                 if v["doc_id"] == doc_id}
 
-    def search(self, scope, query_vector, top_k=5, doc_id=None):
+    def search(self, scope, query_vector, top_k=5, doc_id=None,
+               seq_eq=None, doc_ids=None):
         # SDK 语义:doc_id 过滤 + 余弦降序 + top_k(阈值由适配层后置过滤)
         scored = []
         for item in self.rows.get(scope, {}).values():

@@ -119,9 +119,15 @@ def _chat_json_retry(llm, messages, *, conv_id, stage, retries=1):
     raise last_error
 
 
-def _select_capability(llm, user_input, background, conv_id, table):
+def _select_capability(llm, user_input, background, conv_id, table, flow=None):
     """能力选择调用(select):抽出供 extract_slots 与追问话题判定复用
-    (2026-11-17 追问话题切换,与筑基侧同源)。返回选择器原始 JSON dict。"""
+    (2026-11-17 追问话题切换,与筑基侧同源)。返回选择器原始 JSON dict。
+
+    flow(2026-11-17 锚定行):进行中的能力场景+槽位进选择 prompt,指代
+    取值只认当前 flow 的槽位——长会话里各场景槽位并存,改写器会把追问
+    锚到历史场景的旧值(先问过资质再问强检"那如果只是内部校准用的呢",
+    改写锚到资质场景的旧对象而非当前 flow 的对象)。
+    """
     choices = {k: {'label': c.get('label'), 'intent': c.get('intent')} for k, c in table.items()}
     # 必填参数清单进候选声明(2026-11-17 缺参引导,与筑基侧同源):改写器
     # 不知道哪些槽位缺了要追问,会把背景旧值当"省略补全"塞进 standalone;
@@ -139,10 +145,49 @@ def _select_capability(llm, user_input, background, conv_id, table):
     # 调用形态:改写合并进本就每轮发生的选择调用)
     bg_line = (f'会话背景(追问指代解析用): {json.dumps(background, ensure_ascii=False)}\n'
                if isinstance(background, dict) and background else '')
+    # KG主题行(追问改写):知识库问答不产业务槽位,会话背景里唯一的追问
+    # 原料就是 _kg_topic(最近一次有据回答的文档名+实体)。显式单列并给
+    # 规则,否则它淹没在背景 JSON 里,改写器不知道可用它补省略主语。
+    kg_topic = ''
+    if isinstance(background, dict):
+        _t = background.get('_kg_topic')
+        if isinstance(_t, dict):
+            kg_topic = str(_t.get('topic') or '').strip()
+    topic_line = f'最近知识库问答主题: {kg_topic}\n' if kg_topic else ''
+    topic_rule = (
+        '用户消息是对知识库话题的追问(含指代如"它/该/此/其",或省略了'
+        '主语只问属性)时,standalone 必须用「最近知识库问答主题」补全主语,'
+        '写成不依赖上下文的独立问句(主题记作 T,用户问"那它的A是什么"'
+        '→"T的A是什么")。用户消息表达的是全新话题时不补全;'
+        '实体保真与必填不搬运规则照旧。'
+        '**意图优先于话题连续性**:用户消息本身已完整表达某个已声明能力'
+        '的意图时,必须按该能力判定并给 standalone(可带主题对象),'
+        '不得因「最近知识库问答主题」存在而判 other 走知识库——'
+        '主题只用于补全指代与省略,不改变意图路由。'
+    ) if kg_topic else ''
+    # 进行中 flow 锚定行(2026-11-17):长会话里各场景槽位并存,standalone
+    # 改写会把追问锚到历史场景的旧值——显式标注当前 flow 的场景与槽位,
+    # 只约束指代取值优先级(场景选择仍自由,用户消息明确提到新值时以
+    # 用户消息为准)。
+    flow_line, anchor_rule = '', ''
+    if isinstance(flow, dict) and flow.get('scenario'):
+        _slots = {k: v for k, v in (flow.get('slots') or {}).items()
+                  if v not in ('', None)}
+        flow_line = (f'进行中的能力(最新话题): {flow["scenario"]}'
+                     f' — 已知条件 {json.dumps(_slots, ensure_ascii=False)}\n')
+        anchor_rule = (
+            '若用户消息是对「进行中的能力」的追问(如"那内部校准呢/换一种用途呢"),'
+            'standalone 的指代必须用该能力的槽位值替换,不得把其他能力背景里的'
+            '旧值代入;用户消息明确提到新值时以用户消息为准。'
+            '用户消息是纯指代、省略或仅替换了个别参数值的延续问句时(如换一个'
+            '编号/单号再问、只问某属性),scenario 必须沿用「进行中的能力」,'
+            '不得仅因句中出现其他能力也接受的值就切换能力;'
+            '仅当用户消息完整表达了其他能力的意图时才切换。'
+        )
     selected = _chat_json_retry(llm, [{'role': 'user', 'content': (
         '选择一个能力,仅输出 JSON {"scenario":"能力key或other"'
         ',"standalone":"独立问题"(可选)}。\n'
-        f'{bg_line}能力: {json.dumps(choices, ensure_ascii=False)}\n用户消息: {user_input}\n'
+        f'{bg_line}{topic_line}{flow_line}能力: {json.dumps(choices, ensure_ascii=False)}\n用户消息: {user_input}\n'
         'standalone 仅当用户消息含指代/省略、需结合会话背景才能理解时给出'
         '——两种形态:代词指代(如"这单上的某物")与省略对象只问属性'
         '(如"某属性是多久"="某对象的该属性是多久")。用背景中的具体值'
@@ -151,27 +196,38 @@ def _select_capability(llm, user_input, background, conv_id, table):
         '实体与背景值拼接或合并成组合;能力声明里的 required 参数是必填项:'
         '用户消息本身没给出必填值时不补全、不把背景值塞进独立问题(留空'
         '由下游追问);无需改写时省略该字段。\n'
-        '判定规则:用户消息仅由一个编号组成(纯数字串,或字母前缀+数字的'
+        + (anchor_rule + '\n' if anchor_rule else '')
+        + (topic_rule + '\n' if topic_rule else '')
+        + '判定规则:用户消息仅由一个编号组成(纯数字串,或字母前缀+数字的'
         '组合,两端无其他词语)时,判进度查询能力;'
         '用户消息是仅替换了对象的省略问法(如"那X呢")且会话背景存在话题时,'
-        'scenario 沿用背景中最近话题的能力。\n'
-        '判定规则:问句表达的意图(各能力 label/intent 已声明其管辖的意图)'
-        '优先于句中名词匹配;判 other 前,先确认问句意图不落在任何已声明'
-        '能力的 label/intent 范围内。')}],
+        'scenario 沿用背景中最近话题的能力。'
+        '**继承优先于按新对象名匹配其他能力**:背景场景槽位存在上一轮'
+        '判定的器具/对象时,"那X呢"优先解读为对同一判定场景的换器具追问'
+        '——新对象名称能套入其他能力的 intent 表述,不足以切换能力;'
+        '仅当用户消息完整表达了其他能力的意图时才切换。'
+        '背景中最近话题是知识库问答主题(_kg_topic)且无已接入能力话题时,'
+        '"那X呢"类省略问法 scenario 沿用 other 走知识库,standalone 改写为'
+        '「X 与该主题相关的检测/判定/要求」——不得因 X 是器具名称而改判'
+        '查询登记信息类能力(其登记数据查无时会吐"未找到")。\n'
+        '判定规则:问句表达的意图(各能力 label/intent 已声明其管辖'
+        '的意图)优先于句中名词匹配;判 other 前,先确认问句意图'
+        '不落在任何已声明能力的 label/intent 范围内。')}],
         conv_id=conv_id, stage='assistant.select')
     if not isinstance(selected, dict):
         raise ValueError('能力选择返回非对象')
     return selected
 
 
-def extract_slots(llm, user_input, background, conv_id, scenarios=None, preselected=None):
+def extract_slots(llm, user_input, background, conv_id, scenarios=None, flow=None,
+                  preselected=None):
     table = scenarios if scenarios is not None else _runtime_scenarios()
     if not table:
         return {'scenario': 'other'}
     # preselected(2026-11-17 追问话题切换):调用方已跑过同表同背景的选择
     # 调用时直接复用结果,不烧第二次 select
     selected = preselected if isinstance(preselected, dict) else _select_capability(
-        llm, user_input, background, conv_id, table)
+        llm, user_input, background, conv_id, table, flow=flow)
     standalone = selected.get('standalone')
     standalone = standalone.strip() if isinstance(standalone, str) else ''
     if standalone and len(standalone) > max(len(user_input) * 4, 200):
@@ -213,8 +269,17 @@ def extract_slots(llm, user_input, background, conv_id, scenarios=None, preselec
     scoped = {k: v for k, v in scoped.items() if k in allowed}
     # 抽槽上下文行:"这单上的器具"用最近查到的器具名填参
     bg_payload = json.dumps(scoped, ensure_ascii=False)
+    # _context 注入优先级(对象锚定修复):场景自有槽位/进行中 flow 槽位是
+    # 该场景追问的**第一参照物**;_context 是跨场景的最近业务器具,仅作
+    # 兜底。两者并存时不注入 _context——上一轮判定场景落槽后接另一场景
+    # 查询(_context 被刷成新器具),追问"那如果不用于…呢"被 _context 强
+    # 锚定("即这里的值")带偏,答非所问。场景无槽位时 _context 仍按
+    # 2026-11-16 契约兜底。
     context = background.get('_context') if isinstance(background, dict) else None
-    if isinstance(context, dict) and context:
+    flow_slots_same = (isinstance(flow, dict)
+                       and flow.get('scenario') == scenario
+                       and (flow.get('slots') or {}))
+    if not scoped and not flow_slots_same and isinstance(context, dict) and context:
         bg_payload += ('\n会话上下文(指代解析,如\'这单上的某物\'即这里的值): '
                        + json.dumps(context, ensure_ascii=False))
 
@@ -659,7 +724,9 @@ def _conclude_variants() -> dict:
 
 def compose_conclusion(llm, instrument: str, purpose: str,
                        chunks: list, conv_id: Optional[str],
-                       kind: str = "mandatory", emit=None) -> dict:
+                       kind: str = "mandatory", emit=None,
+                       question: Optional[str] = None,
+                       template_override: Optional[str] = None) -> dict:
     """模型直接返回业务结果;结构或引用非法时上抛,不生成伪结论。
 
     kind 来自场景表 action.conclusion:mandatory(强检三态,默认,走
@@ -670,12 +737,23 @@ def compose_conclusion(llm, instrument: str, purpose: str,
     emit(与筑基侧 6c196a9e 同源,2026-12-03):工具的 ctx.emit 回调。
     传入则结论走流式打字机(conclusion_delta 字段级事件),流失败回退
     同步;缺省(管理端/测试)保持同步 chat_json 路径不变。
+
+    template_override(2026-12-13):设置页「结论模板」组的 Jinja2 模板覆盖
+    (留空=用文件通用默认);渲染走同环境 StrictUndefined,变量契约一致。
     """
     if kind == "mandatory":
-        prompt = _prompt_loader().render(
-            "metrology_assistant", "conclude_mandatory",
-            instrument=instrument or "该器具", purpose=purpose,
-            chunks=_linearize_chunks(chunks), chunk_count=len(chunks))
+        if template_override:
+            prompt = _prompt_loader().render_override(
+                template_override,
+                instrument=instrument or "该对象", purpose=purpose,
+                chunks=_linearize_chunks(chunks), chunk_count=len(chunks),
+                question=question or "")
+        else:
+            prompt = _prompt_loader().render(
+                "metrology_assistant", "conclude_mandatory",
+                instrument=instrument or "该对象", purpose=purpose,
+                chunks=_linearize_chunks(chunks), chunk_count=len(chunks),
+                question=question or "")
         answer = _conclude(llm, prompt, conv_id, emit)
         return _validate_conclusion(
             answer, chunks, ("mandatory", "not_mandatory", "uncertain"))
@@ -683,11 +761,18 @@ def compose_conclusion(llm, instrument: str, purpose: str,
     variant = _conclude_variants().get(kind)
     if variant is None:
         raise ValueError(f"未知结论变体: {kind}")
-    prompt = _prompt_loader().render(
-        "metrology_assistant", "conclude_variant",
-        task=variant["task"], enum_desc=variant["enum_desc"],
-        instrument=instrument, purpose=purpose,
-        chunks=_linearize_chunks(chunks), chunk_count=len(chunks))
+    if template_override:
+        prompt = _prompt_loader().render_override(
+            template_override,
+            task=variant["task"], enum_desc=variant["enum_desc"],
+            instrument=instrument, purpose=purpose,
+            chunks=_linearize_chunks(chunks), chunk_count=len(chunks))
+    else:
+        prompt = _prompt_loader().render(
+            "metrology_assistant", "conclude_variant",
+            task=variant["task"], enum_desc=variant["enum_desc"],
+            instrument=instrument, purpose=purpose,
+            chunks=_linearize_chunks(chunks), chunk_count=len(chunks))
     answer = _conclude(llm, prompt, conv_id, emit)
     _validate_conclusion(answer, chunks, tuple(variant["enum"].split("|")))
     return answer
@@ -836,7 +921,7 @@ def _format_instrument_reply(instruments: list) -> str:
     """价目记录 → 确定性摘要(驼峰键;多行同名记录逐条列出,不丢行)。"""
     parts = []
     for rec in instruments:
-        name = rec.get("name") or "该器具"
+        name = rec.get("name") or "该对象"
         bits = []
         if rec.get("periodMonths") is not None:
             bits.append(f"检校周期 {rec['periodMonths']} 个月")
@@ -923,7 +1008,8 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             if answer_fits_declaration(spec, typed) is not True:
                 background = dict(mem.get('capability_slots') or {}) if mem else {}
                 selected = _select_capability(ctx.llm_client, typed.strip(), background,
-                                              getattr(ctx, 'conv_id', None), table)
+                                              getattr(ctx, 'conv_id', None), table,
+                                              flow=flow)
                 switched = selected.get('scenario')
                 pending_scenario = pending.get('scenario') or (flow or {}).get('scenario')
                 reroute = isinstance(switched, str) and switched in table and switched != pending_scenario
@@ -1015,6 +1101,10 @@ class MetrologyAssistantTool(CardsMixin, Tool):
                     if shortcut:
                         hit, hit_kb = shortcut['hit'], shortcut['kb']
                         match_type = hit.get('matchType') or 'semantic'
+                        # 标注命中的主题同样回填(追问改写):标注问法即干净
+                        # 主题问句,后续追问的改写器需要它解析省略主语
+                        # (否则标注答完再追问,背景里依旧无主题)。
+                        self._remember_kg_topic(ctx, hit.get('question') or '')
                         ctx.trace('metrology.annotation',
                                   '标准问答命中(触发问法短路)'
                                   if match_type == 'exact'
@@ -1043,7 +1133,9 @@ class MetrologyAssistantTool(CardsMixin, Tool):
                             },
                             artifact_type='data',
                         )
-                extracted = extract_slots(ctx.llm_client, user_input, background, getattr(ctx, 'conv_id', None), table, preselected=preselected)
+                extracted = extract_slots(ctx.llm_client, user_input, background,
+                                         getattr(ctx, 'conv_id', None), table,
+                                         flow=flow, preselected=preselected)
                 scenario = extracted['scenario']
                 # 选择器顺手输出的独立问句(condense,零新增调用):本轮后续
                 # (兜底检索/业务参数)全部使用改写后的干净问句。pop 摘出——
@@ -1094,12 +1186,24 @@ class MetrologyAssistantTool(CardsMixin, Tool):
                     # 单号直查——用户以为查自己的单,实际查了别人的单。必填
                     # 判定纯声明驱动(参数声明的 required 标记),缺失走追问;
                     # 可选槽(器具名称)零槽沿用照旧。
+                    # 例外(2026-11-18 换意图指代回归):值来自上轮结果回填的
+                    # 必填槽允许沿用——_context 记录的是系统从查询结果里读到
+                    # 的客观事实("这单/它"所指的对象),沿用它是解析指代不是
+                    # 拿旧查询条件猜新问题;用户输入的槽位值(单号等)不进
+                    # _context,照旧不沿用。纯值级判定,零词表。
                     try:
                         required_slots = {spec.get('slot') for spec in parameter_specs(cfg)
                                           if spec.get('required')}
                     except Exception:  # noqa: BLE001
                         required_slots = set()
-                    base = {k: v for k, v in base.items() if k not in required_slots}
+                    _context = (background.get('_context')
+                                if isinstance(background, dict) else None)
+                    _context_values = ({str(v).strip() for v in _context.values()
+                                        if isinstance(v, str) and v.strip()}
+                                       if isinstance(_context, dict) else set())
+                    base = {k: v for k, v in base.items()
+                            if k not in required_slots
+                            or str(v).strip() in _context_values}
                 merged = merge_slots(extracted, base)
                 # 槽位值按声明 pattern 清洗(纯声明驱动,平台不猜)
                 merged = self._sanitize_identifier_slots(cfg, merged)
@@ -1228,8 +1332,10 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             message = result.error.message if result.error else result.status
             return ToolResult(error_for_llm=f'{noun}查询失败({result.status}): {message}。已如实上报,请稍后重试。')
         # 业务查询成功 → 结果中的名称类字段回填会话上下文(指代解析原料,
-        # 2026-11-16:查过委托单后问"这单上的器具检测费",改写与抽槽都需要)
-        self._remember_result_context(getattr(ctx, 'session_state', None), result)
+        # 2026-11-16:查过委托单后问"这单上的器具检测费",改写与抽槽都需要;
+        # 2026-11-18 值级兜底:列名不认得的英文契约/任意 MCP 命名走
+        # "本轮查询槽值出现在结果首行"判据)
+        self._remember_result_context(getattr(ctx, 'session_state', None), result, merged)
         return getattr(self, action.get('card') or '_table_card')(result, merged, stage)
 
     def _sanitize_identifier_slots(self, cfg, merged):
@@ -1278,12 +1384,18 @@ class MetrologyAssistantTool(CardsMixin, Tool):
     # 的器具列是纯"名称";含"单位"的列(送检单位)明确不碰
     _INSTRUMENT_COL_PRIORITY = (('器具名称', '样品名称'), ('名称',))
 
-    def _remember_result_context(self, mem, result):
+    def _remember_result_context(self, mem, result, query_slots=None):
         """业务结果里的器具/样品名称回填会话上下文(capability_slots._context)。
 
         供追问改写与抽槽做指代解析:"这单上的器具"= 这里的 instrument。
         只记首个非空值;_context 以下划线开头,不在任何场景槽位白名单内,
         不参与澄清与落库。任何失败静默(不影响主流程)。
+
+        query_slots(2026-11-18 值级兜底):本轮查询条件中某槽值恰好出现
+        在结果首行里(价目/能力类:查询的对象名=行内对象名列的值),该值
+        即对象名——列名不认识任何固定字段(英文契约键、任意 MCP 命名都
+        通)。单号类查询条件不出现在结果行里,自然不回填(_context 只记
+        对象,不记单据标识)。纯值级判定,零词表。
         """
         try:
             data = getattr(result, 'data', None)
@@ -1310,6 +1422,13 @@ class MetrologyAssistantTool(CardsMixin, Tool):
                                 and present(value)):
                             found = str(value).strip()
                             break
+            if not found and isinstance(query_slots, dict) and rows:
+                row0 = rows[0] if isinstance(rows[0], (list, tuple)) else []
+                row0_vals = {str(c).strip() for c in row0 if present(c)}
+                for v in query_slots.values():
+                    if isinstance(v, str) and v.strip() and v.strip() in row0_vals:
+                        found = v.strip()
+                        break
             if not found or mem is None:
                 return
             slots = dict(mem.get('capability_slots') or {})
@@ -1317,6 +1436,58 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             mem.set('capability_slots', slots)
         except Exception:  # noqa: BLE001
             logger.debug('结果上下文回填失败(不影响主流程)', exc_info=True)
+
+    @staticmethod
+    def _kg_topic_from_result(result) -> str:
+        """从 KG 检索结果提主题串:top chunk 文档名(prettify)+意图实体。
+
+        docName 形如 GB_T_37242-2018.pdf → GB/T 37242-2018;文档名取前 2
+        (跨库合并),意图实体滤掉与文档名重复的后取前 2。主题是改写器的
+        指代解析原料,不是检索词——保持短、实体密集。
+        """
+        if not isinstance(result, dict):
+            return ''
+        docs = []
+        for c in ((result.get('sources') or {}).get('chunks') or [])[:3]:
+            dn = str((c or {}).get('docName') or '').strip()
+            if not dn:
+                continue
+            stem = re.sub(r'\.(pdf|docx?|md|txt)$', '', dn, flags=re.IGNORECASE)
+            m = re.match(r'^([A-Z]{2,5})_T_(.+)$', stem)
+            pretty = f'{m.group(1)}/T {m.group(2)}' if m else stem.replace('_', ' ')
+            if pretty and pretty not in docs:
+                docs.append(pretty)
+        ents = [
+            str(e).strip()
+            for e in ((result.get('intent') or {}).get('entities') or [])[:4]
+            if str(e).strip()
+        ]
+        parts = docs[:2] + [e for e in ents if not any(e in d or d in e for d in docs)][:2]
+        return '；'.join(dict.fromkeys(parts))[:120]
+
+    def _remember_kg_topic(self, ctx, topic: str) -> None:
+        """知识库问答主题回填会话上下文(capability_slots._kg_topic)。
+
+        供追问改写(standalone)解析省略主语/代词("它/该标准"=这里的最近
+        主题)。KG 问答不产业务槽位,背景此前恒空——改写器无从解析指代/
+        省略主语,追问整句裸奔进检索,聚合到无关文档。只记最近一次
+        (替换不累积,最新有据回答的文档就是当前话题);_kg_topic 以下划线
+        开头,不在任何场景槽位白名单内,不参与澄清与落库。任何失败静默
+        (不影响主流程)。
+        """
+        try:
+            topic = (topic or '').strip()
+            mem = getattr(ctx, 'session_state', None)
+            if not topic or mem is None:
+                return
+            slots = dict(mem.get('capability_slots') or {})
+            prev = slots.get('_kg_topic')
+            if isinstance(prev, dict) and prev.get('topic') == topic:
+                return
+            slots['_kg_topic'] = {'topic': topic}
+            mem.set('capability_slots', slots)
+        except Exception:  # noqa: BLE001
+            logger.debug('KG主题回填失败(不影响主流程)', exc_info=True)
 
     def _run_kg(self, scenario, cfg, ctx, merged, stage, plan, state, user_input):
         from domains.knowledge_graph import service
@@ -1348,8 +1519,16 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             return ToolResult(error_for_llm='知识库检索失败,请稍后重试。')
         chunks = evidence.get('chunks') or []
         instrument, purpose = merged.get('instrument') or '', merged.get('purpose') or ''
+        # 参照物兜底从场景声明的器具槽位 header 派生(零写死):声明
+        # "器具名称"→"该器具";未来领域声明"设备名称"→"该设备"
+        _referent = instrument
+        if not _referent:
+            for _s in parameter_specs(cfg):
+                if _s.get('slot') == 'instrument':
+                    _referent = '该' + (_s.get('header') or '对象').replace('名称', '')
+                    break
         gap = (f'在「{kb_name}」库中未检索到相关依据' if kind == 'answer' else
-               f"在「{kb_name}」库中未检索到「{instrument or '该器具'}({purpose})」的相关依据")
+               f"在「{kb_name}」库中未检索到「{_referent}({purpose})」的相关依据")
         if not chunks:
             answer = {'decision': 'uncertain', 'conclusion': '无法确定', 'evidence': [],
                       'suggestion': '请补充查询条件或联系业务窗口人工确认' if kind == 'answer' else
@@ -1362,11 +1541,20 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             if kind == 'answer':
                 answer = compose_answer(ctx.llm_client, user_input, chunks, getattr(ctx, 'conv_id', None), plan['answer_prompt'])
             else:
+                # 结论模板 组的 Jinja2 模板覆盖;留空用文件通用默认
+                from sdk.pack_api import settings_reader
+                _settings = settings_reader(self._app_state, 'metrology_assistant')
+                _tpl_override = (
+                    (_settings.get('conclude_mandatory_template', '') or '').strip()
+                    if kind == 'mandatory'
+                    else (_settings.get('conclude_variant_template', '') or '').strip()
+                ) or None
                 # 结论卡走流式打字机(conclusion_delta 字段级事件);
                 # 流失败在 _conclude 内部自动回退同步 chat_json
                 answer = compose_conclusion(
-                    ctx.llm_client, instrument, purpose, chunks,
-                    getattr(ctx, 'conv_id', None), kind, emit=ctx.emit)
+                    ctx.llm_client, _referent, purpose, chunks,
+                    getattr(ctx, 'conv_id', None), kind, emit=ctx.emit,
+                    question=user_input, template_override=_tpl_override)
         if not answer['evidence']:
             answer['evidence_gap'] = gap if not chunks else '资料不足以支撑'
         summary = _format_conclusion(answer, gap if not chunks else '资料不足以支撑')
@@ -1440,6 +1628,56 @@ class MetrologyAssistantTool(CardsMixin, Tool):
             return ToolResult(error_for_llm='知识库检索失败,请稍后重试。')
         chunks = (result.get('sources') or {}).get('chunks') or []
         answer = (result.get('answer') or '').strip()
+        # KG主题回填(追问改写):KG 问答不产业务槽位,会话背景此前恒空,
+        # 追问改写器(standalone)无从解析指代/省略主语——把最近一次有据
+        # 回答的主题(top chunk 文档名+意图实体)写回 capability_slots
+        # ._kg_topic,选择器提示词据此补全主语。零新增调用;只记最近
+        # 一次;失败静默。
+        if (not (result.get('intent') or {}).get('out_of_scope')
+                and not result.get('no_evidence')):
+            self._remember_kg_topic(ctx, self._kg_topic_from_result(result))
+        # 范围外终态:意图解析判 out_of_scope → 干净拒答卡,不落
+        # 「暂不支持+能力清单」引导卡——招标要求知识库无匹配时须明确提示
+        # 人工确认。仅认检索层保守判定的 intent.out_of_scope;其余无证据
+        # 情形维持引导卡不变。
+        if (result.get('intent') or {}).get('out_of_scope'):
+            # 拒答话术可配置(设置页>拒答文案,改完即生效);默认话术表驱动
+            # ({labels} 注入当前能力清单,与 no_evidence_notice 同款)——
+            # 不内置业务范围枚举,场景表变更拒答文案自动跟随。配置值为
+            # 空/空白视为未配置(回退默认,防设置页存空串后拒答卡变空白)。
+            from sdk.pack_api import settings_reader
+
+            labels = [c.get('label', k) for k, c in table.items()]
+            if not labels:
+                # 空能力表不套 {labels} 模板(病句守卫),用独立通顺文案
+                refusal = (settings_reader(self._app_state, 'metrology_assistant')
+                           .get('out_of_scope_refusal', '').strip()
+                           or '暂无法回答该问题，当前尚未开通在线咨询能力，请通过服务电话、线下业务窗口咨询')
+            else:
+                labels_text = f"{len(labels)}类问题:{';'.join(labels[:10])}"
+                template = (settings_reader(self._app_state, 'metrology_assistant')
+                            .get('out_of_scope_refusal', '').strip()
+                            or '暂无法回答该问题，您可咨询{labels}相关内容，或通过服务电话、线下业务窗口咨询')
+                try:
+                    refusal = template.format(labels=labels_text)
+                except (KeyError, IndexError, ValueError):
+                    # 配置里写了未知占位符或裸花括号:按原文输出,不吞用户的字
+                    refusal = template
+            return ToolResult(
+                artifact={
+                    'type': 'kg_search_result', 'pack': 'metrology_assistant',
+                    'resultDisplay': 'card', 'answer': refusal,
+                    'kb': result.get('kb') or {},
+                    'subgraph': {'nodes': [], 'edges': []},
+                    'sources': {'entities': [], 'chunks': []},
+                    'cited_chunks': [],
+                    'scenario': '知识库检索', 'answer_kind': 'answer',
+                    'fallback': True, 'outOfScope': True,
+                },
+                artifact_type='data',
+                summary=f'结论: {refusal}',
+                formatted={'kb': (result.get('kb') or {}).get('name', ''), 'chunkCount': 0},
+            )
         if not chunks or not answer:
             # 无召回或无回答:如实引导,不编造(证据红线与场景问答同款)
             return _unsupported_notice(table, tried_kb='知识库', app_state=self._app_state)

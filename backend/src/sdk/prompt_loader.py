@@ -129,6 +129,16 @@ class PromptLoader:
         # frontmatter 一旦读盘就不变,缓存避免每次 render 都 split 文本
         self._frontmatter_cache: dict[tuple, tuple[dict, str]] = {}
 
+    def render_override(self, content: str, **vars) -> str:
+        """渲染设置页/DB 提供的模板覆盖内容。
+
+        与文件模板同 Jinja2 环境(StrictUndefined 同源),变量契约一致;
+        content 为空时抛错——调用方须先判空再走文件默认。
+        """
+        if not content or not content.strip():
+            raise ValueError("render_override: content 为空")
+        return self._jinja_env.from_string(content).render(**vars)
+
     def render(self, pack_name: str, template_name: str, **vars) -> str:
         """渲染单个 prompt 模板,带 section 级缓存。
 

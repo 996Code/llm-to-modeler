@@ -22,6 +22,7 @@ OCR 兜底(pypdfium2+rapidocr)同为可选依赖,未安装时保持纯文字层�
 """
 import io
 import logging
+import os
 import re
 import threading
 import unicodedata
@@ -51,9 +52,31 @@ _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 # 识别质量(实测坏字体映射页密度仅 0.4%,全文档 5700 字符只有 4 个)
 _CTRL_GARBAGE_RATIO = 0.02
 
+# 反爬字模字体(标准公开系统下载的 PDF):ToUnicode 映射缺失/错乱,
+# pypdf 吐出 /Gxx 字形名序列——页面渲染正常但文字层全是假码(实测此类
+# 文档真中文占比不足 2%,LLM 抽取出近零实体)。与 _CTRL_RE 同一哲学:
+# 占比超过该值的页文字层不可信交 OCR 重识别,低于它只剥离假码保留
+# 文字层。阈值远低于实测密度(0.64+),给普通文档留足余量。
+_GLYPH_CODE_RE = re.compile(r"/G[0-9A-Fa-f]{2}")
+_GLYPH_GARBAGE_RATIO = 0.10
+
+# untrusted 页(文字层=假码)的 OCR 替换门槛:识别出这么多字即认定页面
+# 图像可读,直接替换——封面/目录页本来就只有一两百字,不能拿长度比
+_UNTRUSTED_MIN_CHARS = 20
+
 # 短文字层页的扫描件判定:单张图片对象覆盖版面比例达到该值才算
 # "整页图"(扫描页/位图图表页);向量图与普通排版页不含这种对象
 _SCAN_IMAGE_COVERAGE = 0.6
+
+# VL 分层升级质量门:rapidocr 产出过门才保留,不过门的页按页升级
+# 多模态大模型转录(page_ocr 注入,未注入=功能关闭)。门判据全数据驱动:
+# ①不可信页(反爬假码)rapidocr 没过替换闸(原文字层仍垃圾);
+# ②产出过短(候选页有内容,识别近乎空——密表格/图形 det 漏检);
+# ③不可信页 CJK 占比过低(OCR 仍读不出正文)。纯英文扫描页会走 ③,
+# 升级后 VL 转录英文同样成立,只是成本项。
+_VL_ESCALATE_MIN_CHARS = 30
+_VL_ESCALATE_MIN_CJK = 0.05
+_CJK_RE = re.compile("[一-鿿]")
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+")
 
@@ -71,6 +94,54 @@ _CHAPTER_RE = re.compile(
 _SPECIAL_CHAPTER_RE = re.compile(
     r"^[\s\u3000]*(序章|序言|楔子|前言|引子|尾声|後記|后记|番外|主目录|目录|正文|附录)"
     r"([\s\u3000:.:]\S.{0,30})?$")
+
+
+def _strip_recurring_lines(texts: List[str]) -> tuple:
+    """全册重复行剥离:水印串烙进**真实文字层**的件——正文页文字层
+    正常但每页混入 1-2 行水印(如"XX研究院 内部收藏"及其碎裂变体),
+    OCR 阈值救不了(页文字层远超阈值,页也非整页图)。
+
+    判据=行级频次,纯数据驱动:同一行(压空白,前 60 字)出现在
+    ≥ max(4, 1/3 页数) 页 且压缩后 ≤40 字 → 判为运行水印/页眉页脚,
+    整册剥离。归属不受影响:标准号等身份信息在首页标题/文件名/摘要块,
+    片段头有 docName 前缀。<4 页文档频次无意义不剥。碎裂水印(拆成两行
+    的变体)各自独立成频次通道,同样被覆盖。
+
+    Returns: (剥离后的各页文本, 被剥离的行数)。
+    """
+    from collections import Counter
+
+    if len(texts) < 4:
+        return texts, 0
+    freq: Counter = Counter()
+    for t in texts:
+        for key in {
+            _recurring_key(l) for l in str(t or "").splitlines() if l.strip()
+        }:
+            if key:
+                freq[key] += 1
+    threshold = max(4, len(texts) // 3)
+    recurring = {ln for ln, n in freq.items() if n >= threshold}
+    if not recurring:
+        return texts, 0
+    out: List[str] = []
+    stripped = 0
+    for t in texts:
+        kept = []
+        for l in str(t or "").splitlines():
+            if _recurring_key(l) in recurring:
+                stripped += 1
+                continue
+            kept.append(l)
+        out.append("\n".join(kept))
+    return out, stripped
+
+
+def _recurring_key(line: str) -> str:
+    """重复行频次键:压空白;>40 字返回空(不参与剥离——重复的长行是
+    正文级重复,留给跨库去重,不是页眉页脚)。"""
+    key = re.sub(r"\s+", "", str(line))
+    return key[:60] if 0 < len(key) <= 40 else ""
 
 
 def _is_heading_line(stripped: str) -> bool:
@@ -101,7 +172,8 @@ def parse_to_text(filename: str, data: bytes, *, ocr: bool = True,
                   stats: Dict[str, int] = None,
                   on_ocr_progress=None,
                   ocr_engine: str = "rapidocr",
-                  page_ocr=None) -> str:
+                  page_ocr=None,
+                  ocr_workers: int = 0) -> str:
     """按扩展名解析文件为纯文本(无法解析抛 ValueError,由任务层记失败)。
 
     Args:
@@ -115,7 +187,12 @@ def parse_to_text(filename: str, data: bytes, *, ocr: bool = True,
         ocr_engine: 扫描页识别引擎。rapidocr(默认,本地 PP-OCR)/llm
             (调用方注入 page_ocr 回调接多模态大模型——SDK 零领域知识,
             不认识 LLM 客户端,只认"图片进文本出"的函数)。
-        page_ocr: engine=llm 时的识别回调 (PIL.Image) -> str。
+        page_ocr: engine=llm 时的识别回调 (PIL.Image) -> str;rapidocr 引擎
+            时作为 VL 分层升级回调(质量门不过的页按页升级多模态转录,
+            未注入=功能关闭)。
+        ocr_workers: rapidocr 引擎的页内并行 worker 数(0=auto,cpu//2
+            封顶 8;只降不升——全局推理预算按整机核数封顶,任务层想
+            给在线服务留余量时注入更小值)。llm 引擎忽略本参数。
 
     出口统一 NFKC 归一化(P2#12 坑位②):PDF 提取常带兼容字符
     (民法典实测出现康熙部首 ⼀/⼱ 而非规范字 一/巾),下游切块/
@@ -127,7 +204,8 @@ def parse_to_text(filename: str, data: bytes, *, ocr: bool = True,
     if name.endswith(".pdf"):
         return _nfkc(_parse_pdf(data, ocr=ocr, stats=stats,
                                on_ocr_progress=on_ocr_progress,
-                               ocr_engine=ocr_engine, page_ocr=page_ocr))
+                               ocr_engine=ocr_engine, page_ocr=page_ocr,
+                               ocr_workers=ocr_workers))
     if name.endswith(".docx"):
         return _nfkc(_parse_docx(data))
     raise ValueError(f"不支持的文件类型: {filename}(支持 md/txt/pdf/docx)")
@@ -207,7 +285,7 @@ def _decode_text(data: bytes) -> str:
 
 def _parse_pdf(data: bytes, ocr: bool = True, stats: Dict[str, int] = None,
                on_ocr_progress=None, ocr_engine: str = "rapidocr",
-               page_ocr=None) -> str:
+               page_ocr=None, ocr_workers: int = 0) -> str:
     from pypdf import PdfReader
     reader = PdfReader(io.BytesIO(data))
     texts = []
@@ -225,13 +303,25 @@ def _parse_pdf(data: bytes, ocr: bool = True, stats: Dict[str, int] = None,
             if n_ctrl / max(len(text), 1) > _CTRL_GARBAGE_RATIO:
                 garbage.append(i)
             text = _CTRL_RE.sub("", text)
+        # 反爬字模假码(/Gxx 字形名序列):页面渲染正常但文字层全是假码,
+        # 抽取近零产出——密度超线判不可信交 OCR 重识别,低于线只剥离保留。
+        n_glyph = len(_GLYPH_CODE_RE.findall(text))
+        if n_glyph:
+            ctrl_stripped += n_glyph * 4
+            if n_glyph * 4 / max(len(text), 1) > _GLYPH_GARBAGE_RATIO:
+                garbage.append(i)
+            text = _GLYPH_CODE_RE.sub(" ", text)
         if _SURROGATE_RE.search(text):
             text, dropped = _fix_surrogates(text)
             ctrl_stripped += dropped
         texts.append(text)
+    # 重复行剥离(水印串烙进真实文字层):在稀疏页判定前做——剥掉水印后
+    # 部分页可能落进短页阈值,顺势进 OCR 复核(更准的识别路径)
+    texts, _recurring_stripped = _strip_recurring_lines(texts)
     # OCR 候选:①无/近无文字层的页——空页直接候选(无可失去);非空短页
     # 先结构复核(_filter_scan_pages),纯短文本页(章末空白/整页图表的
-    # 短图注)文字层可信,不再误送 OCR;②文字层垃圾页(并集去重)
+    # 短图注)文字层可信,不再误送 OCR;②文字层垃圾页(控制字符/反爬
+    # 字形码占比高);两者并集去重
     sparse = [i for i, t in enumerate(texts) if len(t) < _PAGE_TEXT_SPARSE]
     if sparse and ocr:
         sparse = _filter_scan_pages(data, texts, sparse)
@@ -239,7 +329,9 @@ def _parse_pdf(data: bytes, ocr: bool = True, stats: Dict[str, int] = None,
     if candidates and ocr:
         texts = _ocr_fill_pages(data, texts, candidates, stats=stats,
                                 on_ocr_progress=on_ocr_progress,
-                                ocr_engine=ocr_engine, page_ocr=page_ocr)
+                                ocr_engine=ocr_engine, page_ocr=page_ocr,
+                                untrusted=set(garbage),
+                                ocr_workers=ocr_workers)
     if stats is not None:
         stats["pages"] = len(texts)
         stats["ocrPages"] = len(candidates) if ocr else 0
@@ -248,13 +340,19 @@ def _parse_pdf(data: bytes, ocr: bool = True, stats: Dict[str, int] = None,
             stats["ocrEngine"] = ocr_engine
         if ctrl_stripped:
             stats["ctrlStripped"] = ctrl_stripped
+        if _recurring_stripped:
+            stats["recurringStripped"] = _recurring_stripped
     _warn_watermark_scan(texts, ocr, stats)
     return "\n\n".join(t for t in texts if t)
 
 
 # 一页文字层低于此字符数视为"疑似无文字层"(空页直接 OCR;非空短页
-# 需结构证据——整页大图覆盖——才 OCR,见 _filter_scan_pages)
-_PAGE_TEXT_SPARSE = 10
+# 需结构证据——整页大图覆盖——才 OCR,见 _filter_scan_pages)。
+# 10→50:水印戳扫描件的文字层被烙进每页固定短水印(如"XX研究院 内部收藏"
+# =18 字),原阈值 10 恰好放行 → 只导入水印。50 让此类页进入 sparse,
+# 再由 _filter_scan_pages 按整页大图覆盖做结构复核:真扫描页(整页图)
+# 送 OCR 提取正文,无图覆盖的合法短页(章末空白/短图注)仍被挡住不误送。
+_PAGE_TEXT_SPARSE = 50
 
 
 def _filter_scan_pages(data: bytes, texts: List[str],
@@ -314,25 +412,70 @@ def _warn_watermark_scan(texts: List[str], ocr: bool,
 # RapidOCR 默认 intra_op_num_threads=-1:det/cls/rec 三个 ONNX session 每个
 # 都吃满全部核;而 TaskManager 允许不同库的导入并行(TASK_WORKERS,默认 2),
 # 叠加起来就是线程超额订阅的 CPU 风暴 + 双份模型内存。三道闸:
-# ① 进程级单例——模型只加载一份;② 线程封顶——牺牲单任务速度换整机稳定;
-# ③ 推理锁——并行导入的 OCR 段逐页串行,任意时刻只有一张渲染位图在内存。
+# ① 进程级单例——模型只加载一份;② 线程封顶(intra_op=2)——单次 Run
+# 至多吃 2 核;③ 推理信号量——全局并发数×intra≤核数,TASK_WORKERS 并行
+# 导入共享同一预算(旧版是整段推理锁:任意时刻仅 1 次 Run,单文档导入
+# 只吃 1 核——多核生产机几十页扫描件要等很久,批量导入消化不动;
+# 改为页内并行+全局信号量,单文档数倍加速,跨文档总预算不变)。
 _OCR_INTRA_THREADS = 2
 _OCR_RENDER_SCALE = 2.5  # ~180dpi,中文识别与速度的实测平衡点(上限)
 _OCR_MAX_SIDE = 2000     # 对齐 RapidOCR Global.max_side_len 的内部降采样线
 _OCR_LLM_CONCURRENCY = 3  # llm 引擎页级并发:网络调用无本地资源争抢
 _OCR_ENGINE = None
 _OCR_ENGINE_LOCK = threading.Lock()
-_OCR_INFER_LOCK = threading.Lock()
+
+
+def _ocr_infer_concurrency() -> int:
+    """全局 OCR 推理并发(auto):cpu//intra,封顶 8 防大核机位图内存失控。
+
+    硬件派生而非配置——预算语义是"整机共享",单文档想更温和用任务层
+    ocr_workers 参数下调(只能降不能升,升预算必须换机器)。"""
+    return max(1, min(8, (os.cpu_count() or 4) // _OCR_INTRA_THREADS))
+
+
+def _build_ocr_engine():
+    """构造一个 RapidOCR 实例(独立 session+各自的 intra 线程池)。"""
+    from rapidocr_onnxruntime import RapidOCR
+
+    return RapidOCR(intra_op_num_threads=_OCR_INTRA_THREADS)
+
+
+# 并发推理用的实例池(队列借还):共享单例的并发 Run 会话内线程池上互相
+# 排队——实测 4 路并发反而变慢;每 worker 独立 session 才真并行。
+# 实例数=推理预算(~20MB/实例一次性投入),队列 get() 天然背压,兼任
+# 并发上限(取代旧推理信号量)。
+_OCR_ENGINE_QUEUE = None
+
+
+def _ocr_engine_checkout():
+    """借一个引擎实例(全部忙时阻塞——背压即并发上限)。"""
+    global _OCR_ENGINE_QUEUE
+    if _OCR_ENGINE_QUEUE is None:
+        with _OCR_ENGINE_LOCK:
+            if _OCR_ENGINE_QUEUE is None:
+                import queue as _queue
+
+                q = _queue.Queue()
+                for _ in range(_ocr_infer_concurrency()):
+                    q.put(_build_ocr_engine())
+                _OCR_ENGINE_QUEUE = q
+    return _OCR_ENGINE_QUEUE.get()
+
+
+def _ocr_engine_checkin(eng) -> None:
+    """归还引擎实例(识别完成/异常都须归还,防泄漏)。"""
+    if _OCR_ENGINE_QUEUE is not None:
+        _OCR_ENGINE_QUEUE.put(eng)
 
 
 def _ocr_engine():
-    """进程级 RapidOCR 单例(懒加载,双检锁)。"""
+    """进程级 RapidOCR 单例(懒加载,双检锁)——单线程路径(测试/探测)用;
+    并发路径走 _ocr_engine_checkout 独立实例池。"""
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
         with _OCR_ENGINE_LOCK:
             if _OCR_ENGINE is None:
-                from rapidocr_onnxruntime import RapidOCR
-                _OCR_ENGINE = RapidOCR(intra_op_num_threads=_OCR_INTRA_THREADS)
+                _OCR_ENGINE = _build_ocr_engine()
     return _OCR_ENGINE
 
 
@@ -346,16 +489,28 @@ def _render_scale(page) -> float:
 
 def _ocr_fill_pages(data: bytes, texts: List[str], sparse_pages: List[int],
                     stats: Dict[str, int] = None, on_ocr_progress=None,
-                    ocr_engine: str = "rapidocr", page_ocr=None) -> List[str]:
+                    ocr_engine: str = "rapidocr", page_ocr=None,
+                    untrusted=None, ocr_workers: int = 0) -> List[str]:
     """OCR 兜底:候选页(空文字层/整页大图的短文字层/文字层垃圾页)
     渲染成图 → 识别。
 
     ocr_engine: rapidocr(默认,本地 PP-OCR)/ llm(调用方注入的 page_ocr
     回调——任务层接多模态大模型;SDK 零领域知识,只认回调本身)。
+    untrusted: 文字层已判定不可信的页码集(控制字符/反爬字形码密度超线)。
+    默认 OCR 文本须比原文字层更长才替换——保护值得保护的好文本;但
+    untrusted 页文字层本身就是假码(反爬字模页剥离假码后的残留空白/伪
+    CJK 常仍长于 OCR 正文,"更长"闸反而把乱码保护下来),故只要有
+    ≥_UNTRUSTED_MIN_CHARS 的识别产出就替换。
     OCR 依赖未安装时保持原行为(返回原文字层),由任务层按"无有效文本"
     报错——不因可选依赖缺失而炸掉 md/txt/文字层 pdf 的解析。
     """
     import pypdfium2
+
+    def _should_replace(i: int, ocr_text: str) -> bool:
+        if len(ocr_text) > len(texts[i]):
+            return True
+        return bool(untrusted and i in untrusted
+                    and len(ocr_text) >= _UNTRUSTED_MIN_CHARS)
 
     def _degrade(reason: str) -> List[str]:
         logger.warning(reason)
@@ -371,13 +526,14 @@ def _ocr_fill_pages(data: bytes, texts: List[str], sparse_pages: List[int],
             return (page_ocr(img) or "").strip()
     else:
         try:
-            import rapidocr_onnxruntime  # noqa: F401  仅探测;实例走 _ocr_engine() 单例
+            import rapidocr_onnxruntime  # noqa: F401  仅探测;实例走实例池
         except ImportError as e:
             return _degrade(f"pdf OCR 兜底不可用(未安装 rapidocr-onnxruntime): {e}")
-        _ocr = _ocr_engine()
 
-        def _recognize(img) -> str:
-            result, _ = _ocr(img)
+        # 并发识别走实例池借还(共享单例会话内线程池排队,见
+        # _OCR_ENGINE_QUEUE);_recognize(img, eng) 由调用方注入实例
+        def _recognize(img, eng) -> str:
+            result, _ = eng(img)
             return "\n".join(r[1] for r in (result or []))
 
     if on_ocr_progress:
@@ -411,7 +567,7 @@ def _ocr_fill_pages(data: bytes, texts: List[str], sparse_pages: List[int],
                     except Exception as e:  # noqa: BLE001
                         logger.warning(f"pdf 第 {i + 1} 页 OCR 失败(跳过): {e}")
                         continue
-                    if len(ocr_text) > len(texts[i]):
+                    if _should_replace(i, ocr_text):
                         texts[i] = ocr_text
                         filled += 1
                     if on_ocr_progress:
@@ -420,28 +576,92 @@ def _ocr_fill_pages(data: bytes, texts: List[str], sparse_pages: List[int],
                         except Exception:  # noqa: BLE001
                             pass
         else:
-            # rapidocr 引擎:本地 CPU 推理,渲染+推理整体持锁——位图
-            # ~10MB/页,并行导入时逐页排队,内存峰值只有一份
-            for n, i in enumerate(sparse_pages):
-                page = pdf[i]
+            # rapidocr 引擎(并行化):有界流水线——主线程串行渲染
+            # (pypdfium2 非线程安全,与 llm 引擎同款),推理交线程池
+            # (onnxruntime Run 释放 GIL,页间真并行)。三道闸:
+            # ① 渲染闸(容量=worker 数)——worker 空闲才渲染下一页,在飞
+            #   位图 ≤ worker 数(~10MB/页,几百页扫描件不会一次全渲爆
+            #   内存,也不像 llm 引擎那样无界囤积);
+            # ② 实例池队列——跨文档共享实例预算(实例数×intra≤核数),
+            #   get() 阻塞即背压,单文档并行化不放大整机负载;
+            # ③ VL 分层升级质量门(见 _VL_* 常注)——不过门的页按页
+            #   升级多模态大模型转录。
+            # worker 数=任务层注入(只降不升,封顶=实例池容量)或 auto
+            # (cpu//2 封顶 8);回写按页序消费 future,与旧串行版行为一致。
+            from concurrent.futures import ThreadPoolExecutor
+
+            _budget = _ocr_infer_concurrency()
+            _workers = max(1, min(int(ocr_workers or 0) or _budget, _budget))
+            _render_gate = threading.Semaphore(_workers)
+
+            def _vl_gate(i: int, ocr_text: str) -> bool:
+                """质量门:rapidocr 该页产出是否需要升级 VL(见 _VL_* 常注)。"""
+                _t = (ocr_text or "").strip()
+                if len(_t) < _VL_ESCALATE_MIN_CHARS:
+                    return True
+                if untrusted and i in untrusted:
+                    if not _should_replace(i, ocr_text):
+                        return True
+                    if len(_CJK_RE.findall(_t)) / max(len(_t), 1) < _VL_ESCALATE_MIN_CJK:
+                        return True
+                return False
+
+            def _infer(i: int, img) -> str:
+                eng = _ocr_engine_checkout()
                 try:
-                    with _OCR_INFER_LOCK:
-                        img = page.render(scale=_render_scale(page)).to_pil()
-                        ocr_text = _recognize(img)
-                        del img
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"pdf 第 {i + 1} 页 OCR 失败(跳过): {e}")
-                    continue
+                    text = _recognize(img, eng)
                 finally:
-                    page.close()
-                if len(ocr_text) > len(texts[i]):
-                    texts[i] = ocr_text
-                    filled += 1
-                if on_ocr_progress:
+                    _ocr_engine_checkin(eng)
+                try:
+                    # VL 分层升级:质量门不过的页在此按页升级(img 闭包仍存活,
+                    # 主循环在全部 future 消费前不写 texts[i],读原文字层安全)。
+                    # VL 产出更长才采纳(替换闸在主循环照常裁决);失败降级
+                    # rapidocr 原产出,不阻断导入。
+                    if page_ocr is not None and _vl_gate(i, text):
+                        try:
+                            vl_text = (page_ocr(img) or "").strip()
+                            if len(vl_text) > len((text or "").strip()):
+                                if stats is not None:
+                                    stats["ocrVlEscalated"] = (
+                                        stats.get("ocrVlEscalated", 0) + 1
+                                    )
+                                text = vl_text
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(
+                                f"pdf 第 {i + 1} 页 VL 升级失败(降级 rapidocr 产出): {e}"
+                            )
+                    return text
+                finally:
+                    _render_gate.release()
+
+            with ThreadPoolExecutor(max_workers=_workers) as pool:
+                futures = []
+                for i in sparse_pages:
+                    _render_gate.acquire()
+                    page = pdf[i]
                     try:
-                        on_ocr_progress(n + 1, len(sparse_pages))
-                    except Exception:  # noqa: BLE001
-                        pass
+                        img = page.render(scale=_render_scale(page)).to_pil()
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"pdf 第 {i + 1} 页渲染失败(跳过): {e}")
+                        page.close()
+                        _render_gate.release()
+                        continue
+                    page.close()
+                    futures.append((i, pool.submit(_infer, i, img)))
+                for n, (i, fut) in enumerate(futures):
+                    try:
+                        ocr_text = fut.result(timeout=600)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"pdf 第 {i + 1} 页 OCR 失败(跳过): {e}")
+                        continue
+                    if _should_replace(i, ocr_text):
+                        texts[i] = ocr_text
+                        filled += 1
+                    if on_ocr_progress:
+                        try:
+                            on_ocr_progress(n + 1, len(sparse_pages))
+                        except Exception:  # noqa: BLE001
+                            pass
     finally:
         pdf.close()
     if stats is not None:

@@ -284,6 +284,7 @@ class PgGraphStore:
 
     @staticmethod
     def _node_dict(row: Dict[str, Any]) -> Dict[str, Any]:
+        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
         return {
             "id": row["id"] or "",
             "name": row["name"] or row["normalized_name"] or "",
@@ -291,6 +292,8 @@ class PgGraphStore:
             "type": row["type"] or "",
             "description": row["description"] or "",
             "aliases": list(row["aliases"] or []),
+            # 上位词(extra.hypernyms):种子扩展/候选渲染消费
+            "hypernyms": list(extra.get("hypernyms") or []),
             "sourceDocs": list(row["source_docs"] or []),
             "typeStatus": row["type_status"] or "",
             "updatedAt": row["updated_at"] or "",
@@ -361,7 +364,7 @@ class PgGraphStore:
                 continue
             a = agg.setdefault(n, {"name": e.get("name") or n, "type": "",
                                    "desc": "", "status": "", "aliases": [],
-                                   "occ": []})
+                                   "hypernyms": [], "occ": []})
             a["type"] = e.get("type") or ""
             a["status"] = e.get("type_status") or ""
             if e.get("description"):
@@ -369,6 +372,9 @@ class PgGraphStore:
             for al in (e.get("aliases") or []):
                 if al and al not in a["aliases"]:
                     a["aliases"].append(al)
+            for h in (e.get("hypernyms") or []):
+                if h and h not in a["hypernyms"]:
+                    a["hypernyms"].append(h)
             for cid in (e.get("chunk_ids") or [e.get("chunk_id") or ""]):
                 if cid not in a["occ"]:
                     a["occ"].append(cid)
@@ -433,20 +439,26 @@ class PgGraphStore:
         for _attempt in (0, 1):
             row = conn.execute(
                 "SELECT name, type, description, aliases, source_docs, "
-                "source_chunks, type_status FROM graph_nodes "
+                "source_chunks, type_status, extra FROM graph_nodes "
                 "WHERE scope = ? AND normalized_name = ? FOR UPDATE",
                 (scope, n)).fetchone()
             if row is None:
+                # 首写建节点:上位词归一化后随 extra 落库(写侧归一化,查询侧
+                # 直接按词精确匹配,无需二次归一)
+                hyper = [normalize_name(str(h)) for h in (a.get("hypernyms") or [])]
+                hyper = [h for h in dict.fromkeys(hyper) if h and h != n][:8]
+                extra_new = json.dumps({"hypernyms": hyper}, ensure_ascii=False) if hyper else "{}"
                 cur = conn.execute(
                     "INSERT INTO graph_nodes "
                     "(scope, normalized_name, id, name, type, description, "
                     " aliases, source_docs, source_chunks, type_status, "
-                    " created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    " created_at, updated_at, extra) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb) "
                     "ON CONFLICT (scope, normalized_name) DO NOTHING",
                     (scope, n, entity_node_id(scope, n), a["name"], a["type"],
                      a["desc"], a["aliases"], [doc_id],
-                     [c for c in a["occ"] if c], a["status"], now, now))
+                     [c for c in a["occ"] if c], a["status"], now, now,
+                     extra_new))
                 if cur.rowcount:
                     return
                 continue   # 并发已插入:重读合并
@@ -457,13 +469,29 @@ class PgGraphStore:
             for c in a["occ"]:
                 if c and c not in chunks:
                     chunks.append(c)
+            # 上位词(extra.hypernyms):别名走 refs 表且有唯一指称纪律/
+            # 泛称去争议,上位词天然多实体共享(机械臂/仿人机器人的上位
+            # 都是"机器人"),放 aliases 会被 contested 机制误清——独立车道
+            # 存 extra,查询侧(词典召回/种子匹配)按词精确匹配。写入即
+            # 归一化(与查询侧 normalize_name 同源)。
+            extra = row["extra"] if isinstance(row["extra"], dict) else {}
+            hyper_raw = a.get("hypernyms") or []
+            hyper = [normalize_name(str(h)) for h in hyper_raw]
+            hyper = [h for h in dict.fromkeys(hyper) if h and h != n][:8]
+            if hyper:
+                merged = list(dict.fromkeys(
+                    [h for h in (extra.get("hypernyms") or []) if h != n] + hyper
+                ))[:8]
+                if merged != (extra.get("hypernyms") or []):
+                    extra = {**extra, "hypernyms": merged}
             conn.execute(
                 "UPDATE graph_nodes SET type = ?, type_status = ?, "
                 "description = ?, aliases = ?, source_docs = ?, "
-                "source_chunks = ?, updated_at = ? "
+                "source_chunks = ?, extra = ?::jsonb, updated_at = ? "
                 "WHERE scope = ? AND normalized_name = ?",
                 (a["type"], a["status"], row["description"] or a["desc"],
                  _merge_ordered(row["aliases"], a["aliases"]), docs, chunks,
+                 json.dumps(extra, ensure_ascii=False),
                  now, scope, n))
             return
 
@@ -508,27 +536,31 @@ class PgGraphStore:
         return {r["normalized_name"] for r in rows if r["normalized_name"]}
 
     def list_entity_aliases(self, scope: str) -> Dict[str, Dict[str, Any]]:
-        """库内全部实体的别名+类型+描述表:normalized_name -> {type, aliases[], description}。
+        """库内全部实体的别名+类型+描述表:normalized_name -> {type, aliases[], description, hypernyms[]}。
 
         导入流水线批次间用它做实体消歧:图里某实体已经积累了别名(如
         张小凡 的别名含"鬼厉"),后续批次抽到"鬼厉"时就有据可依地把
         它并回张小凡,而不是另立节点。type 随附,合并前做同类型校验;
         description 随附,词表渲染属性提示(指称消解的特征对卡材料)。
+        hypernyms 随附:上位词提示抽取 LLM 看到族属关系,新实体选上位词
+        时与既有实体对齐(机械臂 上位:机器人 → 后续同类实体不再另立写法)。
         """
         self._check_scope(scope)
         with self._db.connect() as conn:
             rows = conn.execute(
-                "SELECT normalized_name, type, aliases, description "
+                "SELECT normalized_name, type, aliases, description, extra "
                 "FROM graph_nodes WHERE scope = ? ORDER BY normalized_name",
                 (scope,)).fetchall()
         out: Dict[str, Dict[str, Any]] = {}
         for r in rows:
             n = r["normalized_name"]
             if n:
+                extra = r["extra"] if isinstance(r["extra"], dict) else {}
                 out[n] = {
                     "type": r["type"] or "",
                     "aliases": [x for x in (r["aliases"] or []) if x],
                     "description": r["description"] or "",
+                    "hypernyms": list(extra.get("hypernyms") or []),
                 }
         return out
 
@@ -542,8 +574,8 @@ class PgGraphStore:
         self._check_scope(scope)
         with self._db.connect() as conn:
             rows = conn.execute(
-                "SELECT normalized_name, name, type, aliases, source_chunks, "
-                "description, created_at FROM graph_nodes "
+                "SELECT normalized_name, name, type, aliases, source_docs, "
+                "source_chunks, description, created_at FROM graph_nodes "
                 "WHERE scope = ? ORDER BY normalized_name",
                 (scope,)).fetchall()
         out = []
@@ -556,6 +588,11 @@ class PgGraphStore:
                 "name": r["name"] or n,
                 "type": r["type"] or "",
                 "aliases": [x for x in (r["aliases"] or []) if x],
+                # 源文档列表:此前映射漏掉该字段,文件名实体化按 sourceDocs
+                # 过滤本文档实体永远为空 → 全部 document 节点成孤点(1540/1540
+                # 零边),图谱浏览搜标准号出两个无关联节点。加键对其他调用方安全
+                # (四个调用方均为加键读取)。
+                "source_docs": list(r["source_docs"] or []),
                 "source_chunks": list(r["source_chunks"] or []),
                 "description": r["description"] or "",
                 "created_at": r["created_at"] or "",
@@ -759,6 +796,12 @@ class PgGraphStore:
         """
         self._check_scope(scope)
         with self._db.connect() as conn:
+            # 超时豁免:大批量知识库(数千份文档/数万实体)的重导清理=
+            # 引用计数删边+legacy extra 遍历+孤儿节点大删除,池级
+            # statement_timeout(默认 10s)必超时——任务反复失败"图存储
+            # 清理失败: canceling statement due to statement timeout"。
+            # SET LOCAL 只作用于本事务,不影响池里其他连接的护栏语义。
+            conn.execute("SET LOCAL statement_timeout = '600s'")
             cur = conn.execute(
                 "DELETE FROM graph_edges WHERE scope = ? AND doc_id = ?",
                 (scope, doc_id))
@@ -951,25 +994,35 @@ class PgGraphStore:
             return []
         lowers = [t.lower() for t in normalized]
         _COLS = ("id, normalized_name, name, type, description, aliases, "
-                 "source_docs, type_status, updated_at")
+                 "source_docs, type_status, updated_at, extra")
+        # 上位词通道:词匹配种子实体的上位类属(写侧已归一化,直接按词比)。
+        # 种到具体实体后由 retrieval 做种子扩展带上其子图。extra 是 JSONB,
+        # 用 jsonb_array_elements_text 取 extra->'hypernyms' 的元素。
+        # 列引用必须写 h.value(点号):写成 h(value) 会被 PG 解析成函数调用
+        # h(value)→"function h(text) does not exist"。
+        _HYPER = (" OR EXISTS (SELECT 1 FROM jsonb_array_elements_text("
+                  "coalesce(extra->'hypernyms','[]'::jsonb)) AS h(value) "
+                  "WHERE h.value = ANY(?))")
         with self._db.connect() as conn:
             rows = [dict(r) for r in conn.execute(
                 f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
                 "normalized_name = ANY(?) OR EXISTS ("
                 "SELECT 1 FROM unnest(aliases) AS t(a) "
-                "WHERE lower(a) = ANY(?))) "
+                "WHERE lower(a) = ANY(?))"
+                + _HYPER + ") "
                 "ORDER BY normalized_name LIMIT ?",
-                (scope, normalized, lowers, limit)).fetchall()]
+                (scope, normalized, lowers, normalized, limit)).fetchall()]
             if not rows:
                 prefixes = [t + "%" for t in normalized]
                 rows = [dict(r) for r in conn.execute(
                     f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
                     "normalized_name LIKE ANY(?) OR EXISTS ("
                     "SELECT 1 FROM unnest(aliases) AS t(a) "
-                    "WHERE lower(a) LIKE ANY(?))) "
+                    "WHERE lower(a) LIKE ANY(?))"
+                    + _HYPER + ") "
                     "ORDER BY normalized_name LIMIT ?",
                     (scope, prefixes,
-                     [p.lower() for p in prefixes], limit)).fetchall()]
+                     [p.lower() for p in prefixes], normalized, limit)).fetchall()]
             if not rows:
                 rows = [dict(r) for r in conn.execute(
                     f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
@@ -1033,18 +1086,24 @@ class PgGraphStore:
         if not q or limit <= 0:
             return []
         _COLS = ("id, normalized_name, name, type, description, aliases, "
-                 "source_docs, type_status, updated_at")
+                 "source_docs, type_status, updated_at, extra")
         with self._db.connect() as conn:
             # 双向:实体名 ⊆ 问题(文件名长串内嵌实体) ∪ 问题 ⊆ 实体名
             # (口语短词命中长实体名)。护栏:实体名≥2 挡单字符噪音。
+            # 上位词通道:问题提及类别词(如"机器人")时,把以它为上位的
+            # 具体实体(机械臂/仿人机器人)也带进候选——家族映射规则的
+            # 判定材料,词表随导入期抽取自动增厚。
             rows = [dict(r) for r in conn.execute(
                 f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
                 "strpos(?, normalized_name) > 0 AND length(normalized_name) >= 2"
                 " OR strpos(normalized_name, ?) > 0"
                 " OR EXISTS (SELECT 1 FROM unnest(aliases) AS t(a) "
                 "WHERE strpos(?, lower(a)) > 0)"
+                " OR EXISTS (SELECT 1 FROM jsonb_array_elements_text("
+                "coalesce(extra->'hypernyms','[]'::jsonb)) AS h(value) "
+                "WHERE strpos(?, h.value) > 0 AND length(h.value) >= 2)"
                 ") ORDER BY length(normalized_name) DESC, normalized_name LIMIT ?",
-                (scope, q, q, q, limit)).fetchall()]
+                (scope, q, q, q, q, limit)).fetchall()]
             return [self._node_dict(r) for r in rows]
 
     @staticmethod

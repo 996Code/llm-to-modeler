@@ -457,6 +457,11 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
         page_ocr = None
         if ocr_engine == "llm":
             page_ocr = _make_llm_page_ocr(app_state, conv_id)
+        elif _cfg(app_state, "ocr_vl_escalation_enabled", False):
+            # VL 分层升级:rapidocr 主引擎+质量门,不过门的页按页升级
+            # 多模态大模型转录。默认关(费用敏感,按需逐库/全插件开);
+            # llm 引擎本身全页走多模态,无需再注入。
+            page_ocr = _make_llm_page_ocr(app_state, conv_id)
         # 引擎标签贯穿心跳与完成日志——逐页进度里就能看出当前用的哪个引擎
         if ocr_engine == "llm":
             _gm = getattr(getattr(app_state, "llm_client", None), "config", None)
@@ -475,7 +480,11 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
 
             text = parse_to_text(doc["filename"], data, stats=parse_stats,
                                  on_ocr_progress=_ocr_progress,
-                                 ocr_engine=ocr_engine, page_ocr=page_ocr)
+                                 ocr_engine=ocr_engine, page_ocr=page_ocr,
+                                 # rapidocr 页内并行 worker 数(0=auto:cpu//2 封顶 8,
+                                 # 全局预算按整机核数封顶,本参数只降不升——给在线
+                                 # 检索/嵌入留余量时调小);llm 引擎忽略
+                                 ocr_workers=int(_cfg(app_state, "ocr_workers", 0) or 0))
             # 解析完立即释放原始字节:后续 LLM 抽取/向量化阶段不再需要它,
             # 大文件(数百 MB)若一直持有,叠加 embedding 推理会顶爆容器
             # 内存上限(450MB 实测在向量写入期被 cgroup OOM,靠断点续跑
@@ -489,15 +498,27 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
         # 扫描页 OCR 情况让用户可见(任务中心日志;引擎随行——换引擎可感知)
         if parse_stats.get("ocrPages"):
             handle.log(f"检测到 {parse_stats['ocrPages']} 页需 OCR 复核,"
-                       f"{ocr_label} 补充文本 {parse_stats['ocrFilled']} 页",
+                       f"{ocr_label} 补充文本 {parse_stats['ocrFilled']} 页"
+                       + (
+                           f",其中 {parse_stats['ocrVlEscalated']} 页质量门不过"
+                           "已升级多模态转录"
+                           if parse_stats.get("ocrVlEscalated") else ""
+                       ),
                        ocr_pages=parse_stats["ocrPages"],
                        ocr_filled=parse_stats["ocrFilled"],
-                       ocr_engine=ocr_label)
+                       ocr_engine=ocr_label,
+                       **({"ocr_vl_escalated": parse_stats["ocrVlEscalated"]}
+                          if parse_stats.get("ocrVlEscalated") else {}))
         # 坏字体映射产生的垃圾字符已剥离(控制符/孤立代理对,不剥离会炸 PG 写入)
         if parse_stats.get("ctrlStripped"):
             handle.log(f"清理无法入库的文本码点 {parse_stats['ctrlStripped']} 个"
                        "(可能影响公式符号,请核对原文)",
                        ctrl_stripped=parse_stats["ctrlStripped"])
+        # 水印串烙进真实文字层的件:全册重复行已剥离(判据=行级频次)
+        if parse_stats.get("recurringStripped"):
+            handle.log(
+                f"剥离全册重复行(疑似运行水印/页眉页脚) {parse_stats['recurringStripped']} 行",
+                recurring_stripped=parse_stats["recurringStripped"])
         handle.log(f"文档解析: {raw_len}B → {len(text)} 字符({doc['filename'].rsplit('.', 1)[-1]} 格式)",
                    raw_bytes=raw_len, text_chars=len(text))
 
@@ -741,9 +762,12 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
                     r["chunk_id"] = chunk["id"]
                 for ent in entities:
                     key = ent["normalized_name"]
-                    if key in batch_entities:  # 批内合并(别名/描述/块溯源并集)
+                    if key in batch_entities:  # 批内合并(别名/上位词/描述/块溯源并集)
                         batch_entities[key]["aliases"] = list(dict.fromkeys(
                             batch_entities[key]["aliases"] + ent.get("aliases", [])))
+                        batch_entities[key]["hypernyms"] = list(dict.fromkeys(
+                            batch_entities[key].get("hypernyms", [])
+                            + ent.get("hypernyms", [])))[:6]
                         if not batch_entities[key].get("description"):
                             batch_entities[key]["description"] = ent.get("description", "")
                         batch_entities[key]["chunk_ids"] = list(dict.fromkeys(
@@ -982,8 +1006,11 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
             from sdk.graph_store import normalize_name as _norm
             std_norm = _norm(stem)
             all_ents = graph.list_entities(kb_id)
+            # 键名:list_entities 返回 source_docs(驼峰 sourceDocs 不存在该键,
+            # 过滤恒空 → document 节点全部孤点)。排除自身防自连。
             doc_ents = [e for e in all_ents
-                        if doc_id in (e.get("sourceDocs") or [])][:3]
+                        if doc_id in (e.get("source_docs") or [])
+                        and e.get("normalized") != std_norm][:3]
             entities = [{
                 "name": stem, "normalized_name": std_norm, "type": "document",
                 "description": f"文档「{doc['filename']}」的标准编号(文件名实体)",
@@ -992,7 +1019,9 @@ def _run_import(handle, app_state, store, kb_id: str, doc_id: str, force: bool,
             }]
             relations = [{
                 "source": std_norm, "target": e["normalized"],
-                "type": "相关", "description": f"{stem} 涉及的实体",
+                # 文件名实体的连边类型(专名,不用泛化的"相关"):泛化类型会
+                # 持续污染本体待审列表(每导入一份文档多一条类型外待审)。
+                "type": "文件名称", "description": f"{stem} 涉及的实体",
                 "evidence": "", "chunk_id": f"{doc_id}:std",
             } for e in doc_ents if e.get("normalized")]
             graph.upsert_batch(kb_id, doc_id, entities, relations)
@@ -1277,11 +1306,18 @@ def _extract_chunk(loader, llm, kb: Dict, chunk: Dict, glossary: Dict,
             entry = graph_aliases.get(name) or {}
             aliases = entry.get("aliases") or []
             alias_note = f" 别名:{'/'.join(aliases[:8])}" if aliases else ""
+            # 上位词提示:抽取 LLM 看到族属关系,新实体选上位词时与既有
+            # 实体对齐(机械臂 上位:机器人 → 后续同类实体不再另立别的写法)
+            hyper_note = (
+                f" 上位:{'/'.join((entry.get('hypernyms') or [])[:2])}"
+                if entry.get("hypernyms")
+                else ""
+            )
             # 属性提示(描述截断):指称消解的特征对卡材料——"毛脸雷公嘴"
             # 之类描写靠它对到孙悟空,而不只靠名字匹配
             desc = (entry.get("description") or "").strip()
             attr_note = f" ·{desc[:24]}" if desc else ""
-            glossary_lines.append(f"- {name}({typ}){alias_note}{attr_note}")
+            glossary_lines.append(f"- {name}({typ}){alias_note}{hyper_note}{attr_note}")
 
     # 围栏 defang:文档内容是不可信输入,原文里的 ``` 能闭合 extract.j2
     # 的代码围栏并注入抽取指令;统一换成无害的 ~~~ 再进 prompt
@@ -1446,12 +1482,18 @@ def _normalize_extraction(data: Dict) -> Tuple[List[Dict], List[Dict]]:
         if not normalized or normalized in seen:
             continue
         seen.add(normalized)
+        _hyper = _clean_llm_text(str(e.get("hypernym") or "")).strip()[:24]
+        _hyper = _hyper if _hyper and normalize_name(_hyper) != normalized else ""
         entities.append({
             "name": name, "normalized_name": normalized,
             "type": _clean_llm_text(str(e.get("type") or "concept")).strip()[:60] or "concept",
             "description": _clean_llm_text(str(e.get("description") or "")).strip()[:500],
             "aliases": [_clean_llm_text(str(a)).strip()[:120] for a in (e.get("aliases") or [])
                         if _clean_llm_text(str(a)).strip()][:10],
+            # 上位词:单字段收进列表车道,与 aliases 分离——别名有唯一指称
+            # 纪律+泛称去争议,上位词天然多方共享(机械臂/仿人机器人的上位
+            # 都是"机器人"),放 aliases 会被 contested 机制误清。
+            "hypernyms": [_hyper] if _hyper else [],
             "chunk_id": "",
         })
 

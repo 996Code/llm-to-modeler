@@ -197,8 +197,14 @@ def env(tmp_path, monkeypatch):
     vector_hits: list = []
 
     class FakeVector:
-        def search(self, kb_id, query_vector, top_k=5, doc_id=None):
-            return [dict(h) for h in vector_hits]
+        def search(self, kb_id, query_vector, top_k=5, doc_id=None,
+                   seq_eq=None, doc_ids=None):
+            # doc_ids(族内取段)按范围过滤仿真;其余参数忽略(与真实实现的
+            # 调用面保持一致,防 kwargs 漂移 TypeError)
+            hits = [dict(h) for h in vector_hits]
+            if doc_ids:
+                hits = [h for h in hits if h.get("docId") in set(doc_ids)]
+            return hits
 
     vector = FakeVector()
     monkeypatch.setattr(runtime, "get_graph", lambda state: graph)

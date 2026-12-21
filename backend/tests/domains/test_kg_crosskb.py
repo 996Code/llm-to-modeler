@@ -32,7 +32,8 @@ class PerKbVector:
     def __init__(self, hits_by_kb):
         self.hits_by_kb = hits_by_kb
 
-    def search(self, kb_id, query_vector, top_k=5, doc_id=None):
+    def search(self, kb_id, query_vector, top_k=5, doc_id=None,
+               seq_eq=None, doc_ids=None):
         return list(self.hits_by_kb.get(kb_id, []))[:top_k]
 
 

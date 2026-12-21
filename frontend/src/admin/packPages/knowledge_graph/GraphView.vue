@@ -49,6 +49,7 @@
           </a-descriptions-item>
           <a-descriptions-item v-if="nodeDetail.description" label="描述">{{ nodeDetail.description }}</a-descriptions-item>
           <a-descriptions-item v-if="nodeDetail.aliases?.length" label="别名">{{ nodeDetail.aliases.join('、') }}</a-descriptions-item>
+          <a-descriptions-item v-if="nodeDetail.hypernyms?.length" label="上位">{{ nodeDetail.hypernyms.join('、') }}</a-descriptions-item>
         </a-descriptions>
         <div style="margin-top: 14px; display: flex; gap: 10px">
           <a-button type="primary" :loading="expanding" @click="expandNode(nodeDetail)">
@@ -226,6 +227,8 @@ async function render(fit: boolean) {
       data: {
         name: n.name, type: n.type || '', desc: n.description || '',
         aliases: n.aliases || [], typeStatus: n.typeStatus || '', deg: degree[n.id] || 0,
+        // 上位词(上位类属):族内检索的锚点,节点详情面板展示
+        hypernyms: n.hypernyms || [],
         color: colorOf(n.type),
       },
     })),

@@ -587,6 +587,8 @@ export interface KgGraphNode {
   id: string; name: string; normalized?: string; type: string
   description: string; aliases: string[]; sourceDocs: string[]
   typeStatus?: string
+  /** 上位词(上位类属):族内检索的锚点,节点详情面板展示 */
+  hypernyms?: string[]
 }
 export interface KgGraphEdge {
   id: string; source: string; target: string; type: string

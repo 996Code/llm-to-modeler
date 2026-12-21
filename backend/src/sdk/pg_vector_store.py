@@ -269,19 +269,30 @@ class PgVectorStore:
     def search(
         self, scope: str, query_vector: List[float], top_k: int = 5,
         doc_id: Optional[str] = None,
+        seq_eq: Optional[int] = None,
+        doc_ids: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """相似度检索(余弦;score = 1 - 余弦距离,越高越相似)。"""
+        """相似度检索(余弦;score = 1 - 余弦距离,越高越相似)。
+
+        seq_eq:只检索指定 seq 的块(如 -1=文档级摘要块,"抽象问法兜底"
+        索引的主题文档检索用)。
+        doc_ids:多文档范围检索(图谱证族后族内取段)——与 doc_id 二选一,
+        同时提供时两者 AND(即限定在 doc_ids 含 doc_id 的集)。
+        """
         return self._with_reconnect(
-            self._search_raw, scope, query_vector, top_k, doc_id)
+            self._search_raw, scope, query_vector, top_k, doc_id, seq_eq, doc_ids)
 
     def _search_raw(
         self, scope: str, query_vector: List[float], top_k: int = 5,
         doc_id: Optional[str] = None,
+        seq_eq: Optional[int] = None,
+        doc_ids: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
 
         ORDER BY embedding <=> %s::vector LIMIT k 可走 HNSW 索引;
-        doc_id 过滤在索引扫描后施加。
+        带 doc/seq 过滤时开 hnsw.iterative_scan(迭代扫描直到凑满 k 个
+        过滤命中),否则后过滤会把低命中率的过滤检索静默打成空结果。
         表不在 → 空结果(检索路径"库还没建"不是错误)。
         """
         self._check_scope(scope)
@@ -295,19 +306,50 @@ class PgVectorStore:
                 logger.warning("pg vector search: 表不存在(库还没建?) scope=%s",
                                 scope[:8])
                 return []
+            conds = []
+            if doc_id:
+                conds.append(sql.SQL("doc_id = {d}").format(d=sql.Placeholder("d")))
+            if doc_ids:
+                conds.append(sql.SQL("doc_id = ANY({ds})").format(ds=sql.Placeholder("ds")))
+            if seq_eq is not None:
+                conds.append(sql.SQL("seq = {s}").format(s=sql.Placeholder("s")))
+            where = (
+                sql.SQL("WHERE ") + sql.SQL(" AND ").join(conds) if conds else sql.SQL("")
+            )
             query = sql.SQL(
                 "SELECT chunk_id, doc_id, seq, text, "
                 "1 - (embedding <=> {qv}::vector) AS score FROM {t}"
                 " {where}"
                 " ORDER BY embedding <=> {qv}::vector LIMIT {k}"
             ).format(qv=sql.Placeholder("qv"), t=self._table(scope),
-                     where=sql.SQL("WHERE doc_id = {d}").format(
-                         d=sql.Placeholder("d")) if doc_id else sql.SQL(""),
-                     k=sql.Placeholder("k"))
+                     where=where, k=sql.Placeholder("k"))
             params: Dict[str, Any] = {"qv": qvec, "k": int(top_k)}
             if doc_id:
                 params["d"] = doc_id
-            rows = conn.execute(query, params).fetchall()
+            if doc_ids:
+                params["ds"] = list(doc_ids)
+            if seq_eq is not None:
+                params["s"] = int(seq_eq)
+            # HNSW 过滤后置陷阱:WHERE 过滤在索引扫描**之后**施加——命中率低
+            # 时(如 16/700 文档)top-N 索引候选被过滤殆尽,实测 0/6 命中,
+            # 过滤检索静默空手而归。无索引库走全表扫描时"过滤后取 top-k"
+            # 是既定语义,建了 HNSW 后该契约被静默破坏;开 iterative_scan
+            # 让扫描迭代到凑满 k 个过滤命中,恢复原语义。strict_order 保证
+            # 返回按真实距离排序(调用方按 score 排序消费)。SET LOCAL 只在
+            # 本事务生效,不污染池内连接的后续查询;老版本 pgvector 无此 GUC
+            # 会报未定义参数——降级为旧行为继续查。
+            if doc_id or doc_ids or seq_eq is not None:
+                try:
+                    with conn.transaction():
+                        conn.execute("SET LOCAL hnsw.iterative_scan = 'strict_order'")
+                        rows = conn.execute(query, params).fetchall()
+                except (
+                    psycopg_errors.UndefinedObject,
+                    psycopg_errors.InvalidParameterValue,
+                ):
+                    rows = conn.execute(query, params).fetchall()
+            else:
+                rows = conn.execute(query, params).fetchall()
         return [{
             "chunkId": r[0],
             "docId": r[1],

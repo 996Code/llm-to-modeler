@@ -102,8 +102,20 @@ class RetrievalFakeVector:
         self.hits = [{"chunkId": "c1", "docId": "d1", "seq": 0,
                       "text": "甲担任A部门经理,负责研发。", "score": 0.88}]
 
-    def search(self, kb_id, query_vector, top_k=5, doc_id=None):
-        return self.hits[:top_k]
+    def search(self, kb_id, query_vector, top_k=5, doc_id=None,
+               seq_eq=None, doc_ids=None):
+        # 范围参数按真实实现语义过滤(真实 pg_vector_store 在 SQL 层
+        # doc_id = ANY(doc_ids) AND seq = seq_eq):族内取段(doc_ids=锚点
+        # 文档族)与摘要块检索(seq_eq=-1)都靠它收敛。fake 不过滤会把
+        # 兄弟文档的块混进 annex,让"文档实体收敛"类断言假失败。
+        hits = self.hits
+        if doc_ids:
+            hits = [h for h in hits if h.get("docId") in set(doc_ids)]
+        if doc_id:
+            hits = [h for h in hits if h.get("docId") == doc_id]
+        if seq_eq is not None:
+            hits = [h for h in hits if h.get("seq") == seq_eq]
+        return hits[:top_k]
 
 
 # ── fixtures ─────────────────────────────────────────────────

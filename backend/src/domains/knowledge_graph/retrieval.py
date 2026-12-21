@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from domains.knowledge_graph import runtime
+from domains.knowledge_graph.store import query_grams
+from sdk.graph_store import normalize_name
 from sdk.observability import (CALL_TYPE_GRAPH as CT_GRAPH,
                              CALL_TYPE_VECTOR as CT_VECTOR,
                              CALL_TYPE_FULLTEXT as CT_FULLTEXT)
@@ -60,6 +62,17 @@ def parse_cited_chunks(answer: str) -> List[int]:
     这里只做文本解析回传,前端据此区分"已引用/已召回未引用"。
     """
     return sorted({int(m) for m in _CITED_CHUNK_RE.findall(answer or "")})
+
+
+# LLM 按 answer.j2 规则照常标注(供 parse_cited_chunks 解析与命中统计),
+# 出域前剥掉行内标记——cited_chunks/sources 结构化字段不受影响,前端
+# "已引用"徽标与参考文档清单仍可用。
+_CITATION_MARK_RE = re.compile(r"\[(?:片段|实体)\s*[:：]\s*[^\]]*\]")
+
+
+def strip_citation_marks(text: str) -> str:
+    """出域前去掉正文行内引用标记([片段:N]/[实体:X])。"""
+    return _CITATION_MARK_RE.sub("", text or "")
 
 
 # 无答案话术默认值(2026-11-20 同步自筑基AI 8c75a7f6):检索层只回
@@ -251,7 +264,7 @@ def _entity_lexicon_candidates(app_state, kbs: List[Dict], query: str) -> List[D
     seen: set = set()
     for kb in kbs:
         try:
-            for c in fn(kb["id"], query, limit=12):
+            for c in fn(kb["id"], query, limit=40):
                 key = str(c.get("normalized") or c.get("name") or "")
                 if not key or key in seen:
                     continue
@@ -261,10 +274,22 @@ def _entity_lexicon_candidates(app_state, kbs: List[Dict], query: str) -> List[D
                         "name": str(c.get("name") or ""),
                         "type": str(c.get("type") or ""),
                         "aliases": [str(a) for a in (c.get("aliases") or [])][:4],
+                        # 上位词:候选渲染进 query 提示词时带出"上位:xxx",
+                        # 家族映射规则的判定材料
+                        "hypernyms": [str(a) for a in (c.get("hypernyms") or [])][:2],
+                        "_norm": key,
                     }
                 )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"实体词典召回失败(库 {kb.get('name')},降级跳过): {e}")
+    # 排序:名字直配(实体名真出现在问题文本里)置顶——原按名字长度降序
+    # 会被别名/上位词渠道的长名节点挤满(长问实测前 12 全是环境类,
+    # "机械臂"3 字被 LIMIT 切掉,LLM 根本没见过被测对象候选)。直配组内
+    # 仍按长度降序(长名=更具体),间接命中(别名/上位词)排后。
+    _q = normalize_name(query)
+    out.sort(key=lambda c: (0 if _q.find(c["_norm"]) >= 0 else 1, -len(c["_norm"])))
+    for c in out:
+        c.pop("_norm", None)
     return out[:30]
 
 
@@ -299,10 +324,16 @@ def parse_query_intent(app_state, query: str, relation_types: List[Dict],
                          temperature=0.0, conv_id=conv_id, stage="kg.query")
     entities = [str(e).strip() for e in (data.get("entities") or []) if str(e).strip()][:10]
     keywords = [str(k).strip() for k in (data.get("keywords") or []) if str(k).strip()][:8]
+    # 规范化检索用语:意图 LLM 把口语问题改写成知识库领域用语(口语器件名
+    # →所属大类规范称谓,去修饰词)——双查询的第二路用它,替代
+    # "entities 机械拼接"(机械拼接只剩"机械臂"一个词,太弱)
+    search_query = str(data.get("search_query") or "").strip()[:60]
     hop = data.get("hop")
     hop = int(hop) if isinstance(hop, (int, str)) and str(hop).isdigit() else 1
     out_of_scope = bool(kb_scopes) and data.get("out_of_scope") is True
-    return {"entities": entities, "keywords": keywords, "hop": max(1, min(hop, 3)),
+    return {"entities": entities, "keywords": keywords,
+            "search_query": search_query,
+            "hop": max(1, min(hop, 3)),
             "out_of_scope": out_of_scope}
 
 
@@ -408,6 +439,47 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                     "type": _hit.get("type") if _hit else None,
                 })
             diagnostics["termDetail"] = list(_term_detail)
+            # 字面直配种子兜底:意图 LLM 偶发只挑条件类实体、漏掉被测
+            # 对象(长问"…机械臂…环境条件是否匹配"实测只给"环境条件")
+            # ——find_entities 分级短路(0 级命中即返回),keywords 补不回;
+            # 且三字实体名(机械臂)过不了反向包含护栏(≥4)。查询文本字面
+            # 命中且名字≥3 字的词表节点直接并入种子(二字泛词"检测/性能"
+            # 被长度挡住)——与词表召回同源,纯数据驱动零写死,任何被点名
+            # 对象通用。
+            #
+            # 同族下位补种:种子的下位节点(hypernym 命中种子名,如 机器人→
+            # 工业机器人/服务机器人)并入种子——图里常无 机器人→工业机器人
+            # 直连边,BFS 到不了它们;而锚点③(同族下位枢纽)要靠它们枚举
+            # 只挂其名下的族文档。find_entities 的上位词通道一次 SQL 带出,
+            # 过滤=hypernym 命中种子名,纯数据驱动。取序=意图种子顺序
+            # (去重保序):集合迭代顺序受 str 哈希随机化影响,种子>6 个时
+            # "哪 6 个参与下位扩展"会随进程重启漂移,是答案方差的隐性来源
+            # ——列表保序让行为可复现。
+            try:
+                _seed_norms = {str(s.get("normalized") or "") for s in seeds}
+                _qn = normalize_name(query)
+                # 词表渠道按名字长度降序取 top12 会被别名/上位词渠道的长名
+                # 节点挤满(长问实测前 12 全是环境类,"机械臂"3 字排尾被切)
+                # ——多取后客户端过滤:只认名字真出现在查询文本里的节点
+                # (字面直配),别名/上位词渠道的间接命中留给 LLM 词表。
+                for c in graph.search_entity_lexicon(kb["id"], query, limit=60):
+                    _n = str(c.get("normalized") or "")
+                    if (_n and len(_n) >= 3 and _n not in _seed_norms
+                            and _qn.find(_n) >= 0):
+                        seeds.append(c)
+                        _seed_norms.add(_n)
+                _seed_names = list(
+                    dict.fromkeys(str(s.get("normalized") or "") for s in seeds)
+                )
+                for s in graph.find_entities(kb["id"], _seed_names[:6], limit=12):
+                    _n = str(s.get("normalized") or "")
+                    if (_n and _n not in _seed_norms
+                            and any(str(h) in _seed_names
+                                    for h in (s.get("hypernyms") or []))):
+                        seeds.append(s)
+                        _seed_norms.add(_n)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"字面直配种子兜底失败(不阻断): {e}")
             _log_retrieval_call(
                 app_state, "graph", "graph:find_entities",
                 request_data={"stage": "kg.find_entities", "kbId": kb["id"],
@@ -432,9 +504,22 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
         _hops = int(intent["hop"])
         _max_nodes = int(_cfg(app_state, "graph_max_nodes", 80))
         _max_edges = int(_cfg(app_state, "graph_max_edges", 150))
+        # 上位词种子扩展:种子实体的上位类属词并入子图起点(如 机械臂→
+        # 机器人)。口语词种到的具体实体自身子图往往贫乏(机械臂 的邻域
+        # 只有来源文档那几条边),借上位词把同族标准的邻域带进答案上下文。
+        # 上限 3 个防子图爆开;词表数据驱动,随导入期上位词抽取不断增厚。
+        _hyper_terms = [
+            str(h)
+            for s in seeds
+            for h in (s.get("hypernyms") or [])
+            if str(h).strip()
+        ]
+        _hyper_terms = list(dict.fromkeys(_hyper_terms))[:3]
         try:
             subgraph = graph.subgraph_around(
-                kb["id"], [s["normalized"] for s in seeds if s.get("normalized")],
+                kb["id"],
+                [s["normalized"] for s in seeds if s.get("normalized")]
+                + _hyper_terms,
                 hops=_hops, max_nodes=_max_nodes, max_edges=_max_edges,
             )
         except Exception as e:
@@ -530,16 +615,20 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
     chunks: List[Dict[str, Any]] = []
     fulltext_hits: List[Dict[str, Any]] = []
 
-    def _run_fulltext(message: str, reason: str) -> List[Dict[str, Any]]:
-        """全文兜底单次执行(图谱零命中路/片段空手救援路共用同一实现,
-        与筑基侧 9ad54365 同源)。"""
+    def _run_fulltext(message: str, reason: str,
+                       doc_names: Optional[Dict[str, str]] = None
+                       ) -> List[Dict[str, Any]]:
+        """全文兜底单次执行(图谱零命中路/片段空手救援路/弱分补充路共用
+        同一实现,与筑基侧 9ad54365 同源)。"""
         _stage("kb_search.fulltext", message, {"kb": kb.get("name") or "", "reason": reason})
         hits: List[Dict[str, Any]] = []
         _t0 = time.monotonic()
         _err = None
         try:
-            _doc_names = {d["id"]: d["filename"]
-                          for d in store.list_documents(kb["id"])}
+            # doc_names 可注入(向量路已取过时复用,list_documents 全量加载
+            # 是 fulltext 墙钟大头,补充车道增量因此只剩一次 GIN 查询)
+            _doc_names = doc_names or {d["id"]: d["filename"]
+                                       for d in store.list_documents(kb["id"])}
             hits = store.search_chunks_fulltext(kb["id"], query, limit=10)
             if effective_filter is not None:
                 hits = [h for h in hits if h.get("docId") in effective_filter]
@@ -601,12 +690,29 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
         _err = None
         _search_failed = False
         hits: List[Dict[str, Any]] = []
+        # qvecs/_doc_names 预定义(族内取段在向量路之后的锚点块里引用——
+        # 向量路禁用/embeddings 抛错时不至于 NameError 靠 except 兜)
+        qvecs: List[List[float]] = []
+        _doc_names: Dict[str, str] = {}
         try:
             k = top_k or int(_cfg(app_state, "vector_top_k", 5))
             vector = runtime.get_vector(app_state)
-            qvec = app_state.llm_client.embeddings(
-                [query], conv_id=conv_id, stage="kg.query_embed",
-                mode="query")[0]
+            # 双查询:整句 embedding 会被口语修饰词带偏(实测"轻量仿人双足
+            # 机械臂的全性能检测"被"仿人/双足"拖进汽车碰撞假人文档空间,
+            # top 0.576 全是噪声)。第二路用意图 LLM 的规范化检索用语
+            # (search_query:口语→领域规范称谓)——缺失时退回 entities+
+            # keywords 机械拼接。两路各自检索、按子块去重取高分合并——
+            # 原句语义保底,领域对齐语义补盲,数据驱动零写死。
+            _sq = str(intent.get("search_query") or "").strip()
+            _intent_terms = (
+                (intent.get("entities") or []) + (intent.get("keywords") or [])
+            )[:8]
+            _terms_q = _sq or " ".join(str(t) for t in _intent_terms if str(t).strip())
+            qtexts = [query]
+            if _terms_q and _terms_q.replace(" ", "") != query.replace(" ", ""):
+                qtexts.append(_terms_q)
+            qvecs = app_state.llm_client.embeddings(
+                qtexts, conv_id=conv_id, stage="kg.query_embed", mode="query")
             # doc 名映射提前(日志里直接给文档名而不是裸 ID)
             _doc_names = {d["id"]: d["filename"] for d in store.list_documents(kb["id"])}
             try:
@@ -616,7 +722,27 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                 # LIMIT 之外被系统性截断——先过滤后截断才拿得足块数
                 search_k = (k * max(1, len(effective_filter) * 2)
                             if effective_filter is not None else k)
-                hits = vector.search(kb["id"], qvec, top_k=search_k)
+                _merged_hits: Dict[str, Dict[str, Any]] = {}
+                for qi, qv in enumerate(qvecs):
+                    # 第二路(归一化查询)窗口×2:族类问题(XX的全性能检测)的
+                    # 答案是一族标准的摘要,分数带挤在 0.6x——窗口不放大,
+                    # 摘要块竞争不过单点高分片段,整族进不了上下文
+                    _k_i = search_k * 2 if (qi > 0 and len(qvecs) > 1) else search_k
+                    for h in vector.search(kb["id"], qv, top_k=_k_i):
+                        _cid = str(h.get("chunkId") or "")
+                        _prev = _merged_hits.get(_cid)
+                        if _prev is None or float(h.get("score") or 0) > float(
+                            _prev.get("score") or 0
+                        ):
+                            _merged_hits[_cid] = h
+                hits = sorted(
+                    _merged_hits.values(),
+                    # 摘要块(seq=-1,"抽象问法兜底"索引)排序加权:族类问题
+                    # ("XX的全性能检测"要一族标准的主旨)在 0.6x 分数带里,
+                    # 摘要挤不过同分的正文片段——+0.03 让主旨优先,
+                    # 分值本身不动(展示/日志口径不变)
+                    key=lambda h: -(_rank_key(h)),
+                )[: search_k * 3]
                 if effective_filter is not None:
                     # D7 元数据白名单/文档实体收敛:命中按文档过滤(空集=零召回)
                     hits = [h for h in hits if h.get("docId") in effective_filter][:k]
@@ -632,7 +758,12 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                     app_state, CT_VECTOR, f"{_vector_backend()}:search",
                     request_data={"stage": "kg.vector_search", "kbId": kb["id"],
                                   "kb": kb.get("name"), "topK": k,
-                                  "query": query[:500], "metric": "COSINE"},
+                                  "query": query[:500],
+                                  # 双查询第二路(意图词表对齐查询);空=单查询
+                                  # (意图词与原句重合)。链路视图据此区分
+                                  # "哪路召回的"
+                                  "termsQuery": (_terms_q[:200] if len(qtexts) > 1 else ""),
+                                  "metric": "COSINE"},
                     response_data={
                         "hits": len(hits),
                         # COSINE 相似度:越高越相似。top/mean 给"这轮召回质量"一眼结论,
@@ -691,6 +822,63 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                     error=str(e), conv_id=conv_id)
             logger.warning(f"向量检索失败,降级纯图谱: {e}")
             diagnostics["vectorDegraded"] = True
+
+        # 全文补充车道:向量 top 分低于阈值=语义路没有强相关内容,但口语
+        # 问法的答案块常"字面可匹配"(embedding 只认近逐字文本,口语重述
+        # 全落 0.6x 噪声带;2-gram 全文一查即中)。既有兜底只在"图谱零种子"
+        # 时跑(上方 fulltextSkippedVectorEnabled),有种子+向量弱分时字面块
+        # 永不可达——检索缺口被 LLM 参数知识"碰巧答对"掩盖。
+        # 补充=向量路成功后补捞一次:gram 覆盖率≥0.5 挡表行碎片(答案块对
+        # 问题的 gram 覆盖 ~0.75,噪声行 ~0.15),只补不同父块、封顶 4 条,
+        # 追加在向量块后(不与 cosine 分竞争排序位)。零种子兜底与"片段
+        # 空手救援"语义不变;向量失败路 hits 为空,本块自然不触发。
+        if (
+            _cfg(app_state, "fulltext_supplement_enabled", True)
+            and hits
+            and float(hits[0].get("score") or 0.0)
+            < float(_cfg(app_state, "fulltext_supplement_min_score", 700)) / 1000.0
+        ):
+            _sup_hits = _run_fulltext(
+                "向量高分缺失,全文补捞字面命中片段…",
+                reason="vector_weak",
+                doc_names=_doc_names or None,
+            )
+            _qgrams = set(query_grams(query))
+
+            def _gram_cover(text: str) -> float:
+                if not _qgrams:
+                    return 0.0
+                return sum(1 for g in _qgrams if g in text) / len(_qgrams)
+
+            _sup_kept = [
+                h for h in _sup_hits if _gram_cover(str(h.get("text") or "")) >= 0.5
+            ]
+            _have_parents = {
+                str(c.get("chunkId") or "").split("#", 1)[0] for c in chunks
+            }
+            _sup_added = 0
+            for h in _sup_kept:
+                _parent = str(h.get("chunkId") or "")
+                if _parent and _parent not in _have_parents and _sup_added < 4:
+                    # annex 豁免分数截断:ts_rank(~0.05)与 cosine 不同量纲,
+                    # 按分数排序会被 merge 的 limit/回填上限切掉——靠
+                    # annex+标记分豁免。标记分 0.75:高于回填 0.55 使其在
+                    # annex 名单排前(不受回填上限挤压),低于强向量命中不
+                    # 冒充语义分;真实 ts_rank 落 fulltext call_logs 可查。
+                    h["score"] = 0.75
+                    h["annex"] = True
+                    chunks.append(h)
+                    _have_parents.add(_parent)
+                    _sup_added += 1
+            diagnostics["fulltextSupplementHits"] = _sup_added
+            diagnostics["fulltextSupplementFiltered"] = len(_sup_hits) - len(_sup_kept)
+            logger.info(
+                "全文补充(vector_weak): top=%.4f 取回%d 覆盖率过筛%d 入列%d",
+                float(hits[0].get("score") or 0.0),
+                len(_sup_hits),
+                len(_sup_kept),
+                _sup_added,
+            )
 
     # 文档实体收敛后零召回:实体指向的文档已删/未解析,或语义查询与
     # 该文档全部片段都不相似——放开范围全库重查一轮,不能空手而归
@@ -754,11 +942,161 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
         chunks.extend(fulltext_hits)
         diagnostics["fulltextHits"] = len(fulltext_hits)
 
+    # 主题文档族回填(图谱枚举主路):族类问题(问某对象"涉及哪些文档/依据
+    # 哪些文件")的答案是一族文档,不是单点片段——向量 top-k 在 0.6x 分数
+    # 带里挤不出整族。图谱里有正确的结构:对象类别节点的 sourceDocs 就是
+    # 同族文档清单,子图的文档实体是用户点名的文档。锚点按**族携带量**排
+    # 优先级(锚点有 [:8] 截断,单文档锚点排前面会把携带整族的枢纽挤出):
+    #   ① 种子上位词枢纽:seeds 经 hypernym 扩展命中的大类节点,
+    #      其 sourceDocs=同族文档;
+    #   ③ 同族下位枢纽 + ④ 种子自带文档族(见下);
+    #   ② 子图 document 实体(点名的文档,只带自身 1 份)最后。
+    # 回填=这些文档的摘要块(seq=-1),annex 豁免后续 merge 的分数截断;
+    # 分值 0.55 不挤占向量排序位。
+    if doc_filter is None and (seeds or (subgraph.get("nodes") or [])):
+        _norm_of = {str(n.get("normalized") or ""): n for n in subgraph.get("nodes") or []}
+        _anchor_nodes: List[Dict[str, Any]] = []
+        # ① 上位词枢纽节点(种子实体的 hypernyms 在子图中命中的节点)
+        for s in seeds:
+            for h in (s.get("hypernyms") or []):
+                n = _norm_of.get(str(h))
+                if n and n not in _anchor_nodes:
+                    _anchor_nodes.append(n)
+        # ③ 同族下位枢纽:锚点的下位节点(hypernyms 命中①锚点)自带文档族,
+        # 但不在种子上位词扩展路上——漏掉它,挂其名下的族文档永远缺席
+        # 清单。判据纯数据驱动:hypernym 命中①锚点 且 sourceDocs≥3。
+        _anchor_norms = {str(n.get("normalized") or "") for n in _anchor_nodes}
+        for n in subgraph.get("nodes") or []:
+            if n in _anchor_nodes or str(n.get("type") or "") == "document":
+                continue
+            if len(n.get("sourceDocs") or []) >= 3 and any(
+                str(h) in _anchor_norms for h in (n.get("hypernyms") or [])
+            ):
+                _anchor_nodes.append(n)
+        # ④ 种子自带文档族:用户点名的术语本身就是一个多文档节点——无
+        # 上位词、非 document 类型时①③全不沾,其文档族永远缺席;但
+        # "点名术语→该术语的文档族"正是最直接的枚举语义。判据=种子自身
+        # sourceDocs≥3 且非 organization(组织节点的 sourceDocs 只是"提到
+        # 过该机构的文档",实测一个技术委员会节点挂 17 份,会把异主题文档
+        # 整族拉进族内检索),纯数据驱动。
+        _org_types = {"organization", "organisation", "org"}
+        for s in seeds:
+            if s in _anchor_nodes or str(s.get("type") or "").lower() in _org_types:
+                continue
+            if len(s.get("sourceDocs") or []) >= 3:
+                _anchor_nodes.append(s)
+        # ② 子图 document 实体(用户点名的文档,单文档锚点)——族枢纽之后
+        # 才轮到它(锚点截断下保族优先)。
+        for n in subgraph.get("nodes") or []:
+            if str(n.get("type") or "") == "document" and n not in _anchor_nodes:
+                _anchor_nodes.append(n)
+        _graph_docs: Dict[str, str] = {}
+        for n in _anchor_nodes[:8]:
+            for d in (n.get("sourceDocs") or [])[:16]:
+                _graph_docs.setdefault(str(d), str(n.get("name") or ""))
+        _hit_docs = {str(c.get("docId") or "") for c in chunks}
+        _fill_ids = [d for d in _graph_docs if d not in _hit_docs][:14]
+        # 主题文档清单:枚举出的标准族以**专门清单节**进回答 prompt——不与
+        # 片段竞争注意力,回答层按清单组织体系答案("全性能检测涉及哪些
+        # 标准"要的是清单,不是碰运气引到的三五段)
+        theme_docs: List[str] = []
+        if _fill_ids:
+            logger.info(
+                "图谱摘要回填: %d 份候选(锚点 %d) %s",
+                len(_graph_docs),
+                len(_anchor_nodes),
+                [(_graph_docs.get(d) or d)[:40] for d in _fill_ids],
+            )
+            try:
+                _names = {d["id"]: d["filename"] for d in store.list_documents(kb["id"])}
+                for sc in store.get_summary_chunks(kb["id"], _fill_ids):
+                    chunks.append(
+                        {
+                            "chunkId": sc["id"],
+                            "docId": sc["docId"],
+                            "kbId": sc["kbId"],
+                            "seq": sc["seq"],
+                            "text": sc["text"],
+                            "score": 0.55,
+                            "docName": _names.get(sc["docId"], ""),
+                            "kbName": kb.get("name") or "",
+                            "annex": True,
+                        }
+                    )
+                    title = (sc["text"] or "").strip().split("。")[0][:70]
+                    theme_docs.append(f"{_names.get(sc['docId'], '')}：《{title}…》")
+                diagnostics["graphSummaryBackfill"] = len(_fill_ids)
+            except Exception as e:
+                logger.warning(f"图谱摘要回填失败(不阻断): {e}")
+        diagnostics["themeDocs"] = theme_docs
+
+        # 族内取段(图谱证族、向量取段):锚点文档族的**正文块**常被同库
+        # 异族高分片段挤出 top_k(实测"共振点较多怎么处理"全库 top10 被
+        # JJF 振动校准类占满,39266 的 4 点规则块进不了上下文,摘要块又不
+        # 含细节)。对锚点文档集合做一次 scoped 向量检索,把族内最相关的
+        # 正文块以 annex(豁免分数截断)带入上下文——图谱负责证明"哪些文档
+        # 是答案",向量负责取出"文档里哪段是答案"。
+        if _graph_docs and kb.get("vectorEnabled"):
+            try:
+                # 此处再取一次:上方向量路的 vector 赋值在 try 内,get_vector
+                # 若失败过,这里引用会 NameError(被兜底吃掉但日志误导)。
+                # 注册表查找零开销,取一次保证有定义。
+                vector = runtime.get_vector(app_state)
+                _have_ids = {str(c.get("chunkId") or "") for c in chunks}
+                _scoped: Dict[str, Dict[str, Any]] = {}
+                for qv in qvecs:
+                    for h in vector.search(
+                        kb["id"], qv, top_k=6, doc_ids=list(_graph_docs.keys())
+                    ):
+                        _cid = str(h.get("chunkId") or "")
+                        _prev = _scoped.get(_cid)
+                        if _prev is None or float(h.get("score") or 0) > float(
+                            _prev.get("score") or 0
+                        ):
+                            _scoped[_cid] = h
+                _scoped_hits = [
+                    h for _cid, h in sorted(
+                        _scoped.items(), key=lambda kv: -float(kv[1].get("score") or 0)
+                    ) if _cid not in _have_ids
+                ][:8]
+                if _scoped_hits:
+                    logger.info(
+                        "族内取段: %d 块(锚点文档 %d 份) %s",
+                        len(_scoped_hits),
+                        len(_graph_docs),
+                        [f"{_doc_names.get(str(h.get('docId') or ''), '')[:24]}" for h in _scoped_hits],
+                    )
+                    for h in _scoped_hits:
+                        chunks.append(
+                            {
+                                "chunkId": h["chunkId"],
+                                "docId": h["docId"],
+                                "kbId": kb["id"],
+                                "seq": h.get("seq"),
+                                "text": h.get("text") or "",
+                                "score": float(h.get("score") or 0.0),
+                                "docName": _doc_names.get(str(h.get("docId") or ""), ""),
+                                "kbName": kb.get("name") or "",
+                                "annex": True,
+                            }
+                        )
+                    diagnostics["scopedFamilyHits"] = len(_scoped_hits)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"族内取段失败(不阻断): {e}")
+
     return {"intent": intent, "seeds": seeds, "subgraph": subgraph,
-            "chunks": chunks, "diagnostics": diagnostics}
+            "chunks": chunks,
+            # 主题文档清单(图谱枚举):回答层按清单组织体系答案,不与片段竞争
+            "theme_docs": diagnostics.pop("themeDocs", []),
+            "diagnostics": diagnostics}
 
 
-def allocate_evidence_caps(chunks: List[Dict[str, Any]]) -> List[int]:
+def allocate_evidence_caps(
+    chunks: List[Dict[str, Any]],
+    *,
+    total_budget: Optional[int] = None,
+    per_chunk: Optional[int] = None,
+) -> List[int]:
     """证据块进 prompt 的逐块截断上限(单一事实源,两路共用)。
 
     KG 回答路(linearize_context)与 metrology 场景判定路
@@ -767,9 +1105,13 @@ def allocate_evidence_caps(chunks: List[Dict[str, Any]]) -> List[int]:
     把依据腰斩(2026-11-19 线上实测:强检目录整表块 2735 字,"压力表"
     在 1136 位,判定路永远看不到 → uncertain)。同步自筑基AI
     (mindatlas develop 293860aa 同源修复)。
+
+    total_budget/per_chunk(跨文档综合):证据来自多份文档时由
+    _synthesis_budget 计算放大预算传入;缺省维持原口径不动。
     """
     caps = [600] * len(chunks)
-    remaining = _CHUNK_TOTAL_BUDGET_CHARS
+    remaining = total_budget or _CHUNK_TOTAL_BUDGET_CHARS
+    cap_max = per_chunk or _PARENT_CONTEXT_MAX_CHARS
     priority = sorted(
         range(len(chunks)),
         key=lambda i: (not chunks[i].get("parentContext"),
@@ -777,14 +1119,56 @@ def allocate_evidence_caps(chunks: List[Dict[str, Any]]) -> List[int]:
     for i in priority:
         if remaining <= 600:
             break
-        cap = min(_PARENT_CONTEXT_MAX_CHARS, remaining)
+        cap = min(cap_max, remaining)
         caps[i] = cap
         remaining -= min(len((chunks[i].get("text") or "").strip()), cap)
     return caps
 
 
-def linearize_context(retrieved: Dict[str, Any]) -> Dict[str, List[str]]:
-    """检索结果 → answer.j2 需要的三段上下文(三元组/实体详情/片段)。"""
+def _synthesis_budget(app_state, doc_count: int) -> Optional[tuple]:
+    """跨文档综合阶梯预算:返回 (总预算, 单块上限)。
+
+    证据来自 ≥synthesis_trigger_docs 份文档时放大证据预算——模型上下文
+    原口径 24000 字符只用了 2~3%,跨文档问题每份平均只摊 ~2400 字,只能
+    列清单没法综合。放大后**调用次数不变**:单次回答调用直接吃全量证据,
+    模型自己组织跨文档对比(answer.j2 synthesis_mode 指令配合)。时延
+    代价=长 prompt 的 prefill,只在跨文档题发生。
+
+    阶梯: <触发值 24000(现状) | 触发值~7 份 80000 | ≥8 份 150000。
+    未启用/未触发返回 None=维持现状。
+    """
+    if not _cfg(app_state, "synthesis_enabled", True):
+        return None
+    trigger = int(_cfg(app_state, "synthesis_trigger_docs", 4))
+    if doc_count < trigger:
+        return None
+    if doc_count >= 8:
+        total = int(_cfg(app_state, "synthesis_budget_max", 150000))
+    else:
+        total = int(_cfg(app_state, "synthesis_budget_mid", 80000))
+    return total, 8000
+
+
+def _evidence_doc_count(chunks: List[Dict[str, Any]]) -> int:
+    """证据覆盖的文档数(distinct docId,缺失退 docName)。"""
+    keys = {
+        (c.get("docId") or c.get("docName") or "?")
+        for c in chunks or []
+    }
+    keys.discard("?")
+    return len(keys)
+
+
+def linearize_context(
+    retrieved: Dict[str, Any],
+    *,
+    evidence_budget: Optional[tuple] = None,
+) -> Dict[str, List[str]]:
+    """检索结果 → answer.j2 需要的三段上下文(三元组/实体详情/片段)。
+
+    evidence_budget(跨文档综合): (总预算, 单块上限) 阶梯预算,
+    None=维持默认口径(24000/5000)。
+    """
     sub = retrieved.get("subgraph") or {}
     nodes = {n["id"]: n for n in sub.get("nodes") or []}
     id_short = lambda nid: nodes.get(nid, {}).get("name", str(nid).rsplit(":", 1)[-1])  # noqa: E731
@@ -835,12 +1219,26 @@ def linearize_context(retrieved: Dict[str, Any]) -> Dict[str, List[str]]:
     # 零命中时全文兜底的整章块先入列先吃光预算,更精准的向量回带窗口
     # 反被挤到 600 保底(顺序倒挂)。同优先级按分数降序;预算耗尽的
     # 块退 600 保底(条目保留不静默丢)。
-    caps = allocate_evidence_caps(raw_chunks)
+    if evidence_budget:
+        caps = allocate_evidence_caps(
+            raw_chunks, total_budget=evidence_budget[0], per_chunk=evidence_budget[1]
+        )
+    else:
+        caps = allocate_evidence_caps(raw_chunks)
     # 单块上限 5000:回带窗口整段进——600 的旧口径会把窗口腰斩,回带等于白做
     chunk_texts = [f"〔{srcs[i]}〕{texts[i][:caps[i]]}"
                    for i in range(len(raw_chunks))]
 
-    return {"triples": triples, "node_details": node_details, "chunk_texts": chunk_texts}
+    # 主题文档清单(图谱枚举)原样透传:answer.j2 以专门清单节呈现,
+    # 回答"涉及哪些标准"类问题时按此组织体系
+    theme_docs = [str(d) for d in (retrieved.get("theme_docs") or [])][:16]
+
+    return {
+        "triples": triples,
+        "node_details": node_details,
+        "chunk_texts": chunk_texts,
+        "theme_docs": theme_docs,
+    }
 
 
 # ── D17 检索自主循环(证据不足时补检一轮) ─────────────────────
@@ -910,6 +1308,16 @@ def _judge_evidence(app_state, kbs, query: str, retrieved: Dict[str, Any],
         return None
 
 
+def _rank_key(h: Dict[str, Any]) -> float:
+    """片段排序键:分数 + 摘要块(seq=-1)微加权(0.03)。
+
+    摘要块是文档主旨索引,族类问题的"一族标准"靠它整体进入上下文;
+    正文片段在 0.6x 分数带与摘要同分时,主旨优先。只影响排序,不改分值。
+    """
+    score = float(h.get("score") or 0)
+    return score + (0.03 if int(h.get("seq") or 0) == -1 else 0.0)
+
+
 def _merge_retrieved(base: Dict[str, Any], extra: Dict[str, Any],
                      limit: int = 12) -> Dict[str, Any]:
     """补检结果融合:chunks 按父块 id 去重(同块保留高分),子图并集。
@@ -924,8 +1332,12 @@ def _merge_retrieved(base: Dict[str, Any], extra: Dict[str, Any],
             continue
         if pid not in seen or float(c.get("score") or 0) > float(seen[pid].get("score") or 0):
             seen[pid] = c
-    merged = sorted(seen.values(),
-                    key=lambda c: -float(c.get("score") or 0))[:limit]
+    # 图谱回填块(annex)豁免分数截断:0.55 的标记分永远挤不过向量命中,
+    # 按分数排序会被 limit 切掉——回填块是"图谱已证明相关"的族成员,
+    # 作为附录保留(上限 20 已在回填处控制:摘要回填≤14+族内取段≤8)
+    ranked = sorted(seen.values(), key=lambda c: -(_rank_key(c)))
+    _fill = [c for c in ranked if c.get("annex")][:20]
+    merged = [c for c in ranked[:limit] if not c.get("annex")] + _fill
     bsub, esub = base.get("subgraph") or {}, extra.get("subgraph") or {}
     nodes = {n["id"]: n for n in bsub.get("nodes") or []}
     for n in esub.get("nodes") or []:
@@ -1057,6 +1469,19 @@ def _answer_llm(
     ).strip()
 
 
+def _intent_query_note(retrieved: Dict[str, Any]) -> str:
+    """归一化检索意图的单行提示(answer prompt 注入材料)。
+
+    search_query 优先(口语→领域规范用语的完整改写);缺失时用 entities
+    拼接(图谱词表对齐写法)。空=不注入,行为同前。
+    """
+    intent = retrieved.get("intent") or {}
+    sq = str(intent.get("search_query") or "").strip()
+    ents = [str(e) for e in (intent.get("entities") or []) if str(e).strip()]
+    note = sq or "、".join(ents[:6])
+    return note[:80]
+
+
 def answer_question(app_state, kb: Dict[str, Any], query: str,
                     conv_id: Optional[str] = None,
                     retrieved: Optional[Dict[str, Any]] = None,
@@ -1154,7 +1579,12 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
             "kb": kb.get("name") or "",
         },
     )
-    ctx = linearize_context(retrieved)
+    # 跨文档综合(路线A):证据覆盖多份文档时放大预算+综合指令,
+    # 单次调用吃全量证据零新增调用;单文档(<触发值)维持原口径零影响
+    _syn_budget = _synthesis_budget(
+        app_state, _evidence_doc_count(retrieved.get("chunks") or [])
+    )
+    ctx = linearize_context(retrieved, evidence_budget=_syn_budget)
 
     _stage(
         "kb_search.answer",
@@ -1168,9 +1598,17 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
         # 库收录范围声明(管理页库描述):进回答 prompt 供模型判定范围外→干净
         # 拒答不罗列资料;空=不注入,行为同前(声明驱动,声明方维护)
         kb_scope=(kb.get("description") or "").strip(),
+        # 归一化检索意图:意图层已把口语问题归一化成领域规范用语
+        # (轻量仿人双足机械臂→工业机器人性能规范)——告诉回答模型这层翻译
+        # 已发生,证据按同族规则呈现,不要再按"对象不同名"误判无关
+        intent_query=_intent_query_note(retrieved),
         query=query,
         triples=ctx["triples"], node_details=ctx["node_details"],
         chunk_texts=ctx["chunk_texts"],
+        theme_docs=ctx.get("theme_docs") or [],
+        # 跨文档综合模式开关(证据覆盖多份文档时为 True):answer.j2 据此
+        # 追加"按主题归纳/显式对比/结论先行"的综合指令
+        synthesis_mode=_syn_budget is not None,
     )
     temperature = int(_cfg(app_state, "answer_temperature", 30)) / 100.0
     answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
@@ -1218,9 +1656,10 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
         ],
     }
     return {
-        "answer": answer,
+        # 出域前剥行内引用标记:正文不再展示 [片段:N]/[实体:X]
+        "answer": strip_citation_marks(answer),
         # 被引用片段编号(从 answer 解析 [片段:N];编号权威源=sources.chunks 顺序)
-        "cited_chunks": parse_cited_chunks(answer),
+        "cited_chunks": parse_cited_chunks(answer),  # 解析用原文(含标记)
         "kb": {"id": kb["id"], "name": kb.get("name") or ""},
         "intent": retrieved.get("intent"),
         "subgraph": sub,
@@ -1439,6 +1878,12 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         "seeds": [s for r in per_kb for s in r.get("seeds") or []],
         "subgraph": subgraph,
         "chunks": merged_chunks,
+        # 主题文档清单跨库收集(去重截断)
+        "theme_docs": list(
+            dict.fromkeys(
+                d for r in per_kb for d in (r.get("theme_docs") or [])
+            )
+        )[:16],
         "diagnostics": diagnostics,
     }
     # D17 检索自主循环(与单库同款,判定用合并结果;多库补检走逐库
@@ -1487,7 +1932,12 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
             "kbs": "、".join(kb.get("name") or "" for kb in kbs),
         },
     )
-    ctx = linearize_context(retrieved)
+    # 跨文档综合(路线A):证据覆盖多份文档时放大预算+综合指令,
+    # 单次调用吃全量证据零新增调用;单文档(<触发值)维持原口径零影响
+    _syn_budget = _synthesis_budget(
+        app_state, _evidence_doc_count(retrieved.get("chunks") or [])
+    )
+    ctx = linearize_context(retrieved, evidence_budget=_syn_budget)
 
     _stage(
         "kb_search.answer",
@@ -1506,9 +1956,15 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         kb_scope="；".join(
             scoped for scoped in ((kb.get("description") or "").strip() for kb in kbs) if scoped
         ),
+        # 归一化检索意图(与单库同款)
+        intent_query=_intent_query_note(retrieved),
         query=query,
         triples=ctx["triples"], node_details=ctx["node_details"],
         chunk_texts=ctx["chunk_texts"],
+        theme_docs=ctx.get("theme_docs") or [],
+        # 跨文档综合模式开关(证据覆盖多份文档时为 True):answer.j2 据此
+        # 追加"按主题归纳/显式对比/结论先行"的综合指令
+        synthesis_mode=_syn_budget is not None,
     )
     temperature = int(_cfg(app_state, "answer_temperature", 30)) / 100.0
     answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
@@ -1558,7 +2014,8 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         ],
     }
     return {
-        "answer": answer,
+        # 出域前剥行内引用标记:同单库口径
+        "answer": strip_citation_marks(answer),
         "cited_chunks": parse_cited_chunks(answer),
         # 展示兼容(前端卡片标题):跨库时 id 置空、name 拼接
         "kb": {"id": "", "name": "、".join(kb.get("name") or "" for kb in kbs)},

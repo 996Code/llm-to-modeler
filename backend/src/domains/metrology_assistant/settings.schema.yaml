@@ -27,3 +27,26 @@ groups:
         label: 常用问题(JSON)
         placeholder: '[{"title":"强检判定","desc":"器具+用途","prompt":"...","icon":"search"}]'
         help: 欢迎页示例卡(JSON 数组,字段 title/desc/prompt/icon);留空用 manifest 默认。改完即生效,无需部署
+
+  - key: refusal
+    title: 拒答文案
+    fields:
+      - key: out_of_scope_refusal
+        type: string
+        label: 范围外拒答话术
+        placeholder: 暂无法回答该问题，您可咨询{labels}相关内容，或通过服务电话、线下业务窗口咨询
+        help: 超出服务范围的提问的拒答话术;留空用内置默认(表驱动,{labels} 自动注入当前能力清单)。改完即生效,无需部署
+
+  - key: prompts
+    title: 结论模板(Jinja2)
+    fields:
+      - key: conclude_mandatory_template
+        type: string
+        label: 主判定结论模板
+        placeholder: (留空用内置通用模板)
+        help: 主判定场景结论的 Jinja2 模板覆盖;可用变量 {{instrument}}/{{purpose}}/{{chunks}}/{{chunk_count}}/{{question}};留空用文件通用默认。改完即生效(60s)
+      - key: conclude_variant_template
+        type: string
+        label: 变体结论模板
+        placeholder: (留空用内置通用模板)
+        help: 变体场景结论的 Jinja2 模板覆盖;可用变量 {{task}}/{{instrument}}/{{purpose}}/{{chunks}}/{{chunk_count}}/{{enum_desc}};留空用文件通用默认。改完即生效(60s)

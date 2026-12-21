@@ -724,6 +724,27 @@ class KGStore:
             "hitCount": int(r["hit_count"] or 0) if "hit_count" in r.keys() else 0,
         } for r in rows]
 
+    def get_summary_chunks(self, kb_id: str, doc_ids: List[str]) -> List[Dict[str, Any]]:
+        """批量取文档级摘要块(seq=-1)——图谱文档摘要回填用。
+
+        结构与 list_chunks 同构。无摘要(未导入完/解析失败)的文档自然缺席。
+        """
+        ids = [d for d in dict.fromkeys(doc_ids) if d]
+        if not ids:
+            return []
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM kg_chunks WHERE kb_id = ? AND seq = -1 "
+                "AND doc_id = ANY(?)",
+                (kb_id, ids),
+            ).fetchall()
+        return [{
+            "id": r["id"], "docId": r["doc_id"], "kbId": r["kb_id"],
+            "seq": int(r["seq"]), "text": r["text"],
+            "charCount": int(r["char_count"] or 0),
+            "status": r["status"],
+        } for r in rows]
+
     def get_chunks_by_ids(self, chunk_ids: List[str]) -> List[Dict[str, Any]]:
         """按 id 批量取块(父子回带:向量命中子块拆父 id 后回查父块全文)。
 

@@ -915,7 +915,13 @@ def test_auto_tool_asks_then_executes_with_runtime_ds(tool, monkeypatch):
 
 def test_conclude_prompts_render_golden():
     """prompt 模板 golden 快照(P3):固定输入渲染,锁关键片段防后人改
-    模板无声漂移(外置时的等价性契约)。"""
+    模板无声漂移(外置时的等价性契约)。
+
+    2026-12-13 通用化(对齐常州分支 proj/changzhouyuan):结论模板去计量域
+    语言——角色从"计量检定业务专家"改为"依据法规/目录进行合规判定的业务
+    专家",术语跟随资料原文(目录称"强制检定"即用"强制检定",称"强制检验"
+    即用"强制检验"),并支持按用户原始问题的否定/假设条件作答。
+    """
     from domains.metrology_assistant.tools.assistant import (
         _conclude_variants, _prompt_loader,
     )
@@ -924,7 +930,7 @@ def test_conclude_prompts_render_golden():
         'metrology_assistant', 'conclude_mandatory',
         instrument='压力表', purpose='贸易结算',
         chunks='- 〔doc〕片段一', chunk_count=1)
-    assert p.startswith('你是计量检定业务专家。根据资料片段判断:"压力表"用于"贸易结算"是否属于强制检定。')
+    assert p.startswith('你是依据法规/目录进行合规判定的业务专家。根据资料片段判断:"压力表"用于"贸易结算"时,是否属于资料所列目录/法规注明的依法强制管理范围。')
     assert '在 chunk_refs 中填写片段编号(1 到 1)' in p
     assert '"decision": "mandatory|not_mandatory|uncertain"' in p
     assert p.rstrip().endswith('资料无关或不足时用 uncertain,可返回空 evidence。')
@@ -936,8 +942,8 @@ def test_conclude_prompts_render_golden():
         task=v['task'], enum_desc=v['enum_desc'],
         instrument='压力表', purpose='',
         chunks='- 〔doc〕片段一', chunk_count=1)
-    assert p2.startswith('你是计量业务专家。任务:根据资料片段回答该器具的检测耗时/出证工作日。')
-    assert '器具:压力表;用途:未说明' in p2
+    assert p2.startswith('你是所在领域业务的专家。任务:根据资料片段回答该对象的检测耗时/出证工作日。')
+    assert '对象:压力表;用途:未说明' in p2
     assert 'decision 必须是 answered(资料能给出耗时/工作日) 或 uncertain(资料不足以回答) 之一' in p2
 
     from domains.knowledge_graph.retrieval import _prompt_loader as kg_loader
@@ -953,3 +959,89 @@ def test_conclude_prompts_render_golden():
         'knowledge_graph', 'sufficiency',
         query='压力表', kb_names='库一、库二', preview='- 〔doc〕片段')
     assert "知识库(跨库合并:库一、库二)" in p4
+
+
+# ── KG 主题回填与选择器主题行(2026-12-21 同步筑基AI proj/changzhouyuan) ──
+
+def test_kg_topic_from_result_prettifies_docname():
+    """主题串:文档名 prettify + 去重 + 实体拼接。"""
+    result = {
+        "sources": {"chunks": [
+            {"docName": "GB_T_37242-2018.pdf", "score": 0.8},
+            {"docName": "GB_T_37242-2018.pdf", "score": 0.7},  # 重复文档名去重
+            {"docName": "JJG_28-2019.pdf", "score": 0.6},
+        ]},
+        "intent": {"entities": ["背景噪声", "噪声测试", "机器人"]},
+    }
+    topic = mta.MetrologyAssistantTool._kg_topic_from_result(result)
+    assert "GB/T 37242-2018" in topic
+    assert "JJG 28-2019" in topic
+
+
+def test_kg_topic_from_result_handles_empty():
+    assert mta.MetrologyAssistantTool._kg_topic_from_result(None) == ""
+    assert mta.MetrologyAssistantTool._kg_topic_from_result({}) == ""
+    assert mta.MetrologyAssistantTool._kg_topic_from_result(
+        {"sources": {"chunks": []}}) == ""
+
+
+def test_remember_kg_topic_writes_and_replaces():
+    """主题回填:写 capability_slots._kg_topic,最新话题替换不累积。"""
+    mem = FakeMem()
+    ctx = SimpleNamespace(session_state=mem)
+    dummy = SimpleNamespace()
+    mta.MetrologyAssistantTool._remember_kg_topic(dummy, ctx, "GB/T 37242-2018")
+    assert mem.get("capability_slots")["_kg_topic"]["topic"] == "GB/T 37242-2018"
+    mta.MetrologyAssistantTool._remember_kg_topic(dummy, ctx, "GB/T 12642-2013")
+    assert mem.get("capability_slots")["_kg_topic"]["topic"] == "GB/T 12642-2013"
+    # 空主题 / 无 mem 静默(不抛)
+    mta.MetrologyAssistantTool._remember_kg_topic(dummy, ctx, "  ")
+    mta.MetrologyAssistantTool._remember_kg_topic(
+        dummy, SimpleNamespace(session_state=None), "X")
+    assert mem.get("capability_slots")["_kg_topic"]["topic"] == "GB/T 12642-2013"
+
+
+class _CaptureLLM:
+    """捕获 select prompt 原文,返回固定 JSON。"""
+
+    def __init__(self, data):
+        self.data, self.contents = data, []
+
+    def chat_json(self, messages, temperature=0.0, conv_id=None, stage=None):
+        self.contents.append(messages[0]["content"])
+        return dict(self.data)
+
+
+def _mini_table():
+    return {
+        "progress_query": {
+            "label": "进度查询",
+            "intent": "查办理进度",
+            "action": {"input_schema": {"properties": {"orderNo": {"title": "委托单号"}},
+                                        "required": ["orderNo"]}},
+        }
+    }
+
+
+def test_select_prompt_carries_kg_topic():
+    """会话背景有 _kg_topic 时,选择器 prompt 显式带主题行与补全规则。"""
+    llm = _CaptureLLM({"scenario": "other"})
+    bg = {"_kg_topic": {"topic": "GB/T 37242-2018 机器人噪声试验方法"}}
+    mta._select_capability(llm, "那它对环境噪声有什么要求？", bg, None, _mini_table())
+    content = llm.contents[0]
+    assert "最近知识库问答主题: GB/T 37242-2018" in content
+    assert "补全主语" in content
+
+
+def test_select_prompt_no_topic_line_when_absent():
+    """无主题时 prompt 不带主题行(零噪声)。"""
+    llm = _CaptureLLM({"scenario": "other"})
+    mta._select_capability(llm, "GB/T 12642 主要技术要求？", {}, None, _mini_table())
+    assert "最近知识库问答主题" not in llm.contents[0]
+
+
+def test_select_prompt_inheritance_priority_rule():
+    """继承优先于按新对象名匹配其他能力——规则入 prompt。"""
+    llm = _CaptureLLM({"scenario": "other"})
+    mta._select_capability(llm, "那充电桩呢", {}, None, _mini_table())
+    assert "继承优先于按新对象名匹配其他能力" in llm.contents[0]

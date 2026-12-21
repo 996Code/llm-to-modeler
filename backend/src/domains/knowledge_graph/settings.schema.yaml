@@ -7,6 +7,11 @@ groups:
   - key: extraction
     title: 抽取与批次
     fields:
+      - key: no_answer_text
+        type: string
+        label: 无答案话术
+        placeholder: 知识库中未找到相关内容,请联系相关业务人员人工确认
+        help: 检索无答案时本 pack 对外展示的话术(kb_search 工具卡/测试页);智能客服入口的兜底话术在 metrology_assistant 的 no_evidence_notice 配置。改完即生效
       - key: chunk_target_chars
         type: int
         label: 目标块字数
@@ -126,6 +131,18 @@ groups:
         default: rapidocr
         env: KG_OCR_ENGINE
         help: PDF 无文字层页的识别引擎;llm = 逐页图片走模型供应商页面配置的多模态模型,识别更全但耗时/费用高于本地 rapidocr
+      - key: ocr_vl_escalation_enabled
+        type: bool
+        label: OCR 质量门不过时升级多模态
+        default: false
+        help: rapidocr 为主引擎;产出过短/文字层不可信(反爬假码)的页自动升级多模态大模型转录(费用敏感,默认关;llm 引擎本身全页走多模态,不受此项影响)
+      - key: ocr_workers
+        type: int
+        label: OCR 页内并行数
+        default: 0
+        min: 0
+        max: 8
+        help: rapidocr 页内并行 worker 数;0=自动(核数派生,封顶 8)。只降不升——升预算须换机器;给在线检索/嵌入留 CPU 余量时调小
 
   - key: display
     title: 展示配置
@@ -178,6 +195,18 @@ groups:
         label: 图谱零命中全文兜底
         default: true
         help: 图谱种子零命中(别名/错别字/部分匹配)时,kg_chunks 走 PG 全文检索(tsvector+GIN,2-gram 分词)补充召回原文片段;兜底失败自动降级不阻断
+      - key: fulltext_supplement_enabled
+        type: bool
+        label: 向量弱分时全文补充
+        default: true
+        help: 向量 top 分低于阈值(语义路无强相关)时补跑一次 2-gram 全文检索捞字面命中片段;补块带 annex 豁免分数截断,按 gram 覆盖率过滤表行碎片
+      - key: fulltext_supplement_min_score
+        type: int
+        label: 全文补充触发阈值(x1000)
+        default: 700
+        min: 100
+        max: 1000
+        help: 向量 top 相似度低于该值即触发全文补充车道(存整数避免浮点表单精度问题,700 = 0.70;调低=更早触发)
       - key: rerank_enabled
         type: bool
         label: 启用 rerank 精排
@@ -189,6 +218,32 @@ groups:
         default: 30
         min: 0
         max: 100
+      - key: synthesis_enabled
+        type: bool
+        label: 跨文档综合
+        default: true
+        help: 证据覆盖多份文档时放大证据预算并启用综合指令(按主题归纳/跨文档对比/结论先行),单次调用零新增;关闭后维持原预算口径
+      - key: synthesis_trigger_docs
+        type: int
+        label: 综合触发文档数
+        default: 4
+        min: 2
+        max: 20
+        help: 证据覆盖文档数达到该值即进入综合模式(预算放大),低于该值维持原预算(单文档/少文档零影响)
+      - key: synthesis_budget_mid
+        type: int
+        label: 综合证据预算(中档,字符)
+        default: 80000
+        min: 24000
+        max: 500000
+        help: 证据覆盖文档数达到触发值但少于8份时的片段总字数预算(原口径24000)
+      - key: synthesis_budget_max
+        type: int
+        label: 综合证据预算(高档,字符)
+        default: 150000
+        min: 50000
+        max: 1000000
+        help: 证据覆盖文档数≥8份时的片段总字数预算;模型输入窗口大,费用随token量增长,机构可按需下调
 
   - key: files
     title: 上传限制

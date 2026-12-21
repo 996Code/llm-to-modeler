@@ -232,9 +232,11 @@ class TestMultiRequeryAdoption:
                 "hop": 1,
                 "better_query": "换个角度的检索词",
             })
+        # linearize_context 接受 evidence_budget(跨文档综合阶梯预算)——
+        # 桩函数须吞掉该关键字参数,否则单库/多库两处调用点传参会 TypeError
         monkeypatch.setattr(retrieval, "linearize_context",
-                            lambda r: {"triples": [], "node_details": [],
-                                       "chunk_texts": [c["text"] for c in r["chunks"]]})
+                            lambda r, **kw: {"triples": [], "node_details": [],
+                                            "chunk_texts": [c["text"] for c in r["chunks"]]})
         monkeypatch.setattr(retrieval, "_prompt_loader",
                             lambda: SimpleNamespace(render=lambda *a, **kw: "ctx"))
         kbs = [{"id": "kb1", "name": "库一"}, {"id": "kb2", "name": "库二"}]
