@@ -181,9 +181,14 @@ def _select_capability(llm, user_input, background, conv_id, table, flow=None):
             '旧值代入;用户消息明确提到新值时以用户消息为准。'
             '用户消息是纯指代、省略或仅替换了个别参数值的延续问句时(如换一个'
             '编号/单号再问、只问某属性),scenario 必须沿用「进行中的能力」,'
-            '不得仅因句中出现其他能力也接受的值就切换能力;'
+            '不得仅因句中出现其他能力也接受的值(如某个编号)就切换能力;'
             '仅当用户消息完整表达了其他能力的意图时才切换。'
         )
+    # 判定规则语序与措辞对齐筑基侧终态(d7dee961b/947be6fc7/b3d85d4a8 逐次
+    # 追加后的整体):意图优先→判 other 守卫→纯编号→省略问法→继承优先。
+    # 此前本仓按历次同步先后把规则追加在句尾:「判定规则」标签出现两次、
+    # 省略问法缺"standalone 写成完整问句"指令、锚定行缺"如某个编号"反例——
+    # 提示词即行为,散装追加会让同一规则在模型眼里出现两个版本。
     selected = _chat_json_retry(llm, [{'role': 'user', 'content': (
         '选择一个能力,仅输出 JSON {"scenario":"能力key或other"'
         ',"standalone":"独立问题"(可选)}。\n'
@@ -198,21 +203,21 @@ def _select_capability(llm, user_input, background, conv_id, table, flow=None):
         '由下游追问);无需改写时省略该字段。\n'
         + (anchor_rule + '\n' if anchor_rule else '')
         + (topic_rule + '\n' if topic_rule else '')
-        + '判定规则:用户消息仅由一个编号组成(纯数字串,或字母前缀+数字的'
-        '组合,两端无其他词语)时,判进度查询能力;'
-        '用户消息是仅替换了对象的省略问法(如"那X呢")且会话背景存在话题时,'
-        'scenario 沿用背景中最近话题的能力。'
+        + '判定规则:问句表达的意图(各能力 label/intent 已声明其管辖的意图)'
+        '优先于句中名词匹配;判 other 前,先确认问句意图不落在任何已声明'
+        '能力的 label/intent 范围内;用户消息仅由一个编号组成(纯数字串,或'
+        '字母前缀+数字的组合,两端无其他词语)时,判进度查询能力;'
+        '用户消息是仅替换了对象的省略问法(如\'那X呢\'/\'换成X试试\',新实体+'
+        '语气词,无完整意图表述)且会话背景存在话题时,scenario 必须沿用背景中'
+        '最近话题的能力,standalone 把新对象与该能力的意图写成完整问句。'
         '**继承优先于按新对象名匹配其他能力**:背景场景槽位存在上一轮'
-        '判定的器具/对象时,"那X呢"优先解读为对同一判定场景的换器具追问'
+        '判定的器具/对象时,\'那X呢\'优先解读为对同一判定场景的换器具追问'
         '——新对象名称能套入其他能力的 intent 表述,不足以切换能力;'
         '仅当用户消息完整表达了其他能力的意图时才切换。'
         '背景中最近话题是知识库问答主题(_kg_topic)且无已接入能力话题时,'
-        '"那X呢"类省略问法 scenario 沿用 other 走知识库,standalone 改写为'
+        '\'那X呢\'类省略问法 scenario 沿用 other 走知识库,standalone 改写为'
         '「X 与该主题相关的检测/判定/要求」——不得因 X 是器具名称而改判'
-        '查询登记信息类能力(其登记数据查无时会吐"未找到")。\n'
-        '判定规则:问句表达的意图(各能力 label/intent 已声明其管辖'
-        '的意图)优先于句中名词匹配;判 other 前,先确认问句意图'
-        '不落在任何已声明能力的 label/intent 范围内。')}],
+        '查询登记信息类能力(其登记数据查无时会吐\'未找到\')。')}],
         conv_id=conv_id, stage='assistant.select')
     if not isinstance(selected, dict):
         raise ValueError('能力选择返回非对象')
@@ -853,12 +858,18 @@ def _unsupported_notice(table=None, tried_kb='', app_state=None):
 
     table = _runtime_scenarios() if table is None else table
     labels = [c.get('label', k) for k, c in table.items()]
-    labels_text = ('当前尚无已接入能力,请联系管理员配置。' if not labels else
+    labels_text = ('暂无已接入能力(请联系管理员配置)' if not labels else
                    f"{len(labels)}类问题:{';'.join(labels[:10])}")
     configured = (settings_reader(app_state, 'metrology_assistant')
                   .get('no_evidence_notice', '').strip())
+    # 空能力表(极端:未配置任何场景)保持专门提示,不硬套"可咨询"句式
+    # (与筑基侧 799befacd 空值硬化同源:此前空表也套模板,渲染成
+    # "当前可咨询当前尚无已接入能力,请联系管理员配置。。请换个问法")
+    template = configured or (
+        '{prefix}当前可咨询{labels}。请换个问法,或联系业务窗口人工确认。'
+        if labels else '当前尚无已接入能力,请联系管理员配置。')
+    # 无可用库(没去检索)不加"已检索"前缀——与"检索了没找到"区分口径
     prefix = f"已检索{tried_kb},未找到相关资料。" if tried_kb else ''
-    template = configured or '{prefix}当前可咨询{labels}。请换个问法,或联系业务窗口人工确认。'
     try:
         text = template.format(labels=labels_text, tried_kb=tried_kb, prefix=prefix)
     except (KeyError, IndexError, ValueError):

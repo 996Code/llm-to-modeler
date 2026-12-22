@@ -110,6 +110,21 @@ def normalize_name(name: str) -> str:
 _REVERSE_MIN_ENTITY_LEN = 4
 _REVERSE_MIN_TERM_LEN = 6
 
+# 上位词通道 SQL 片段(extra->'hypernyms' JSONB 数组,写侧已归一化):find_entities
+# 四级匹配每级同谓词下沉(与筑基侧 be51bf962 同款)。此前只接了精确/前缀
+# 两级——种子是"上位词+修饰"的长串、或只截到上位词前缀时,同族实体在包含/
+# 反向包含级永远召不回(沙盘实测:上位词"压力仪表",词"压力仪"与"压力仪表
+# 检定规程"均 0 命中)。列引用必须写 h.value(点号):写成 h(value) 会被 PG
+# 解析成函数调用→"function h(text) does not exist"。
+_HYPER_BASE = ("SELECT 1 FROM jsonb_array_elements_text("
+               "coalesce(extra->'hypernyms','[]'::jsonb)) AS h(value) WHERE ")
+_HYPER_EXACT_SQL = " OR EXISTS (" + _HYPER_BASE + "h.value = ANY(?))"
+_HYPER_PREFIX_SQL = " OR EXISTS (" + _HYPER_BASE + "h.value LIKE ANY(?))"
+_HYPER_CONTAINS_SQL = " OR EXISTS (" + _HYPER_BASE + "strpos(h.value, ?) > 0)"
+# 反向包含同款双侧长度护栏:上位词过短(如单字类属)不参与反向匹配
+_HYPER_REVERSE_SQL = (" OR EXISTS (" + _HYPER_BASE + "strpos(?, h.value) > 0"
+                      f" AND length(h.value) >= {_REVERSE_MIN_ENTITY_LEN})")
+
 
 def entity_node_id(scope: str, normalized_name: str) -> str:
     return f"{scope}:{normalized_name}"
@@ -998,18 +1013,14 @@ class PgGraphStore:
         # 上位词通道:词匹配种子实体的上位类属(写侧已归一化,直接按词比)。
         # 种到具体实体后由 retrieval 做种子扩展带上其子图。extra 是 JSONB,
         # 用 jsonb_array_elements_text 取 extra->'hypernyms' 的元素。
-        # 列引用必须写 h.value(点号):写成 h(value) 会被 PG 解析成函数调用
-        # h(value)→"function h(text) does not exist"。
-        _HYPER = (" OR EXISTS (SELECT 1 FROM jsonb_array_elements_text("
-                  "coalesce(extra->'hypernyms','[]'::jsonb)) AS h(value) "
-                  "WHERE h.value = ANY(?))")
+        # 四级各带同谓词的 SQL 片段见模块级 _HYPER_*_SQL 定义处注释。
         with self._db.connect() as conn:
             rows = [dict(r) for r in conn.execute(
                 f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
                 "normalized_name = ANY(?) OR EXISTS ("
                 "SELECT 1 FROM unnest(aliases) AS t(a) "
                 "WHERE lower(a) = ANY(?))"
-                + _HYPER + ") "
+                + _HYPER_EXACT_SQL + ") "
                 "ORDER BY normalized_name LIMIT ?",
                 (scope, normalized, lowers, normalized, limit)).fetchall()]
             if not rows:
@@ -1019,18 +1030,20 @@ class PgGraphStore:
                     "normalized_name LIKE ANY(?) OR EXISTS ("
                     "SELECT 1 FROM unnest(aliases) AS t(a) "
                     "WHERE lower(a) LIKE ANY(?))"
-                    + _HYPER + ") "
+                    + _HYPER_PREFIX_SQL + ") "
                     "ORDER BY normalized_name LIMIT ?",
                     (scope, prefixes,
-                     [p.lower() for p in prefixes], normalized, limit)).fetchall()]
+                     [p.lower() for p in prefixes], prefixes, limit)).fetchall()]
             if not rows:
                 rows = [dict(r) for r in conn.execute(
                     f"SELECT {_COLS} FROM graph_nodes WHERE scope = ? AND ("
                     "strpos(normalized_name, ?) > 0 OR EXISTS ("
                     "SELECT 1 FROM unnest(aliases) AS t(a) "
-                    "WHERE strpos(lower(a), ?) > 0)) "
+                    "WHERE strpos(lower(a), ?) > 0)"
+                    + _HYPER_CONTAINS_SQL + ") "
                     "ORDER BY normalized_name LIMIT ?",
-                    (scope, normalized[0], normalized[0], limit)).fetchall()] \
+                    (scope, normalized[0], normalized[0], normalized[0],
+                     limit)).fetchall()] \
                     if len(normalized) == 1 else self._contains_all_terms(
                         conn, scope, normalized, limit, _COLS)
             if not rows:
@@ -1063,9 +1076,10 @@ class PgGraphStore:
                 f" AND length(normalized_name) >= {_REVERSE_MIN_ENTITY_LEN}"
                 " OR EXISTS (SELECT 1 FROM unnest(aliases) AS t(a) "
                 "WHERE strpos(?, lower(a)) > 0"
-                f" AND length(a) >= {_REVERSE_MIN_ENTITY_LEN})) "
+                f" AND length(a) >= {_REVERSE_MIN_ENTITY_LEN})"
+                + _HYPER_REVERSE_SQL + ") "
                 "ORDER BY normalized_name LIMIT ?",
-                (scope, t, t, limit)).fetchall():
+                (scope, t, t, t, limit)).fetchall():
                 out.setdefault(r["normalized_name"], dict(r))
                 if len(out) >= limit:
                     return list(out.values())
@@ -1116,9 +1130,10 @@ class PgGraphStore:
                 f"SELECT {cols} FROM graph_nodes WHERE scope = ? AND ("
                 "strpos(normalized_name, ?) > 0 OR EXISTS ("
                 "SELECT 1 FROM unnest(aliases) AS t(a) "
-                "WHERE strpos(lower(a), ?) > 0)) "
+                "WHERE strpos(lower(a), ?) > 0)"
+                + _HYPER_CONTAINS_SQL + ") "
                 "ORDER BY normalized_name LIMIT ?",
-                (scope, t, t, limit)).fetchall():
+                (scope, t, t, t, limit)).fetchall():
                 out.setdefault(r["normalized_name"], dict(r))
                 if len(out) >= limit:
                     return list(out.values())

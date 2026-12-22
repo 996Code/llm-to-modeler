@@ -47,13 +47,20 @@ export function metrologyPresentation(msg: any, labels: Record<string, string> =
   if (art.type === 'metrology_notice' && typeof art.message === 'string' && art.message.trim()) {
     return { kind: 'notice', title: art.title || '业务提示', status: art.status, answer: art.message }
   }
-  // 通用表格卡(能力导入的缺省卡): columns/rows 直出,超 20 行折叠提示
+  // 空表格 → 干净提示卡(数据查无不渲染裸空表)
+  if (art.type === 'metrology_table' && Array.isArray(art.columns)
+      && Array.isArray(art.rows) && art.rows.length === 0) {
+    return { kind: 'notice', title: '查询结果', status: 'ok', answer: '未找到符合条件的数据。' }
+  }
+  // 通用表格卡(能力导入的缺省卡): columns/rows 直出,超 20 行折叠提示;
+  // 列名先经 data_labels 映射(与 record 卡同款配置驱动——英文契约键
+  // 类 MCP 的列头由 pack 显示配置翻译,未配置的列名原样透传)
   if (art.type === 'metrology_table' && Array.isArray(art.columns) && art.columns.length) {
     const rows = (Array.isArray(art.rows) ? art.rows : []).slice(0, 20)
       .map((row: any[]) => (Array.isArray(row) ? row : [row]).map((cell: any) =>
         cell === null || cell === undefined ? '' : String(cell)))
     const total = typeof art.rowTotal === 'number' ? art.rowTotal : rows.length
-    return { kind: 'table', title: '查询结果', columns: art.columns.map(String), rows, rowTotal: total }
+    return { kind: 'table', title: '查询结果', columns: art.columns.map((c: any) => labels[String(c)] || String(c)), rows, rowTotal: total }
   }
   if (art.type === 'metrology_instrument' && Array.isArray(art.instruments)) {
     // 同名多行(不同量程不同价)逐条成卡,不丢行;无可用字段则回落文字摘要
@@ -74,15 +81,20 @@ export function metrologyPresentation(msg: any, labels: Record<string, string> =
       || (art.pack !== 'metrology_assistant' && !art.scenario)) return null
   const answer = art.answer
   if (answer && typeof answer === 'object' && typeof answer.conclusion === 'string' && Array.isArray(answer.evidence)) {
-    const evidence = answer.evidence.map((item: any) => {
-      const refs = Array.isArray(item.chunk_refs) ? item.chunk_refs.filter((n: any) => Number.isInteger(n) && n > 0 && n <= (art.sources?.chunks?.length || 0)) : []
-      return `${item.text || ''} ${refs.map((n: number) => `[片段:${n}]`).join(' ')}`.trim()
-    }).filter(Boolean)
+    // chunk_refs 引用编号不在正文展示(2026-11-20 用户裁决,与筑基侧
+    // 5bfbd835e 展示层同款):生成端提示词已约束源头不写编号,展示层不拼;
+    // 结构化 cited_chunks 不受影响(徽标跳转仍可用)
+    const evidence = answer.evidence.map((item: any) => (item.text || '').trim()).filter(Boolean)
     return { kind: 'knowledge', title: art.scenario || '知识问答',
       decision: DECISION_LABELS[answer.decision] || answer.decision,
       answer: [answer.conclusion, evidence.length ? `**依据**\n\n${evidence.map((text: string) => `- ${text}`).join('\n')}` : (answer.evidence_gap ? `**依据缺口**\n\n${answer.evidence_gap}` : ''),
         answer.suggestion ? `**建议**\n\n${answer.suggestion}` : ''].filter(Boolean).join('\n\n') }
   }
-  const legacy = typeof answer === 'string' && answer.trim() ? answer : msg.content
+  // 旧版答案同样剥行内引用标记(裁决同上):历史会话里的 [片段:N]/[实体:X]
+  // 不再随正文渲染,引用入口统一走结构化徽标
+  const legacyRaw = typeof answer === 'string' && answer.trim() ? answer : msg.content
+  const legacy = typeof legacyRaw === 'string'
+    ? legacyRaw.replace(/\[(?:片段|实体)\s*[:：]\s*[^\]]*\]/g, '').trim()
+    : legacyRaw
   return typeof legacy === 'string' && legacy.trim() ? { kind: 'knowledge', title: art.scenario || '知识问答', answer: legacy } : null
 }

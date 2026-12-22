@@ -378,15 +378,19 @@ class TestKnowledgeGraphApi:
         tmp_dir = kg_runtime.files_root() / "_upload_tmp"
         assert not tmp_dir.exists() or not any(tmp_dir.iterdir())
 
-    def test_upload_large_file_skips_parse_preview(self, kg_client, monkeypatch):
-        """>64MB 跳过解析预检(防 pdfplumber 内存打挂进程),照常落库。"""
+    def test_upload_never_parses_on_request_thread(self, kg_client, monkeypatch):
+        """上传期不做解析预检(与筑基侧 dde9b62e3 同源)。
+
+        同步文本抽取跑在事件循环线程上,大 PDF 一次几秒到几十秒,期间
+        整个服务不响应任何请求。解析职责在导入任务(同库串行+线程池并发
+        控制+任务级失败兜底)。契约:任何大小的文件,上传期解析器零调用;
+        坏文件上传照收,由导入任务报错(不伤进程)。
+        """
         import domains.knowledge_graph.runtime as kg_runtime
         client, _ = kg_client
         kb = client.post("/api/packs/knowledge_graph/kbs", json={"name": "L"}).json()
         monkeypatch.setattr(kg_runtime, "settings_reader",
                             lambda state: {"max_upload_mb": 500})
-        # 65MB 文本(重复行,md 合法内容);预检若被调用会去解析 65MB——
-        # 用探针断言根本没走到
         from sdk import doc_parser
         called = {"n": 0}
         orig = doc_parser.parse_to_text
@@ -396,12 +400,22 @@ class TestKnowledgeGraphApi:
             return orig(*a, **kw)
 
         monkeypatch.setattr("domains.knowledge_graph.api.parse_to_text", _spy)
+        base = f"/api/packs/knowledge_graph/kbs/{kb['id']}/documents"
+        # ① 普通 md:此前 ≤64MB 会同步预解析
+        r = client.post(base, files=[("files", ("a.md", "# 标题\n正文\n".encode(),
+                                                "text/markdown"))]).json()["items"]
+        assert r[0]["ok"], r[0]
+        # ② 坏 PDF:此前上传即拒("解析失败"),现在照收、导入任务里报错
+        r = client.post(base, files=[("files", ("bad.pdf", b"%PDF-1.4\n%broken",
+                                                "application/pdf"))]).json()["items"]
+        assert r[0]["ok"], r[0]
+        # ③ 65MB 大文件:此前 >64MB 跳过预检,现在同样零调用
         big = ("# 大文件行\n" + "内容行 " * 40 + "\n").encode()
         payload = big * (65 * 1024 * 1024 // len(big) + 1)
-        r = client.post(f"/api/packs/knowledge_graph/kbs/{kb['id']}/documents",
-                        files=[("files", ("large.md", payload, "text/markdown"))]).json()["items"]
+        r = client.post(base, files=[("files", ("large.md", payload, "text/markdown"))]) \
+            .json()["items"]
         assert r[0]["ok"], r[0]
-        assert called["n"] == 0  # 预检被跳过
+        assert called["n"] == 0  # 三种形态上传期都没解析
         assert r[0]["document"]["sizeBytes"] == len(payload)
 
     def test_graph_view_and_expand(self, kg_client):

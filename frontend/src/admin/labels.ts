@@ -49,6 +49,12 @@ export const STAGE_LABELS: Record<string, string> = {
   // 知识图谱检索链路(LLM 三步 + 图/向量库两路)
   'kg.query': 'LLM·检索意图解析',
   'kg.query_embed': 'LLM·查询向量化',
+  // 向量化 stage 全集(与筑基侧 73251ee4c 同源):漏标的 stage 会以原始
+  // 英文串裸露在链路树里
+  'kg.annotation_query': 'LLM·标注查询向量化',
+  'kg.annotation_embed': 'LLM·标注向量化',
+  'kg.embed': 'LLM·文档向量化',
+  'kg.embed_probe': 'LLM·维度探测',
   'kg.answer': 'LLM·组织回答',
   'conversation_title': 'LLM·会话标题生成(后台)',
   'kg.find_entities': '图谱·种子实体匹配',

@@ -66,9 +66,15 @@ def test_complete_answer_survives_tool_and_platform_serialization(tool_env, monk
 
 
 def test_no_evidence_answer_uses_existing_plain_text_model_contract(tool_env, monkeypatch):
+    """检索层零证据不调模型(623eb4f94 起确定性终态):制品 answer 是工具层
+    读 KG settings 的无答案话术,不再是模型自述。"""
     tool, state, ctx = tool_env
     answer = "No supporting evidence was found; this cannot be determined."
-    state.llm_client = SimpleNamespace(chat=lambda *args, **kwargs: answer)
+    real_cfg = retrieval._cfg
+    # 只覆盖 no_answer_text 这一个键,其余设置键(综合预算等)读原值
+    monkeypatch.setattr(retrieval, "_cfg", lambda st, key, default: answer if key == "no_answer_text" else real_cfg(st, key, default))
+    state.llm_client = SimpleNamespace(chat=lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("零证据不得调用回答 LLM")))
     real_answer = retrieval.answer_question
     monkeypatch.setattr(retrieval, "answer_question", lambda state, kb, query, **kwargs:
                         real_answer(state, kb, query, retrieved={
@@ -95,11 +101,16 @@ def test_annotation_answer_is_data_not_reply_and_not_truncated(tool_env, monkeyp
 
 
 @pytest.mark.parametrize("answer", [None, "", "   "])
-def test_missing_answer_does_not_enable_card_only(tool_env, monkeypatch, answer):
+def test_missing_answer_uses_tool_layer_no_answer_text(tool_env, monkeypatch, answer):
+    """缺失答案 → 工具层补 KG settings 的 no_answer_text(与筑基侧 623eb4f94
+    职责收口同源):card 正常出,文案统一且可配置;状态位透传给消费方。"""
     tool, state, ctx = tool_env
+    real_cfg = retrieval._cfg
+    monkeypatch.setattr(retrieval, "_cfg", lambda st, key, default: "知识库中暂无相关内容" if key == "no_answer_text" else real_cfg(st, key, default))
     monkeypatch.setattr(retrieval, "answer_question", lambda *args, **kwargs: _result(answer))
     result = tool.execute({"user_input": "Question"}, ctx)
-    assert result.artifact.get("resultDisplay") != "card"
+    assert result.artifact.get("answer") == "知识库中暂无相关内容"
+    assert result.artifact.get("resultDisplay") == "card"
 
 
 @pytest.mark.parametrize("answer", [None, "", "   "])

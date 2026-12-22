@@ -75,9 +75,11 @@ def strip_citation_marks(text: str) -> str:
     return _CITATION_MARK_RE.sub("", text or "")
 
 
-# 无答案话术默认值(2026-11-20 同步自筑基AI 8c75a7f6):检索层只回
-# 状态(answer 空/无标记),对外文案由 pack 工具层经 settings
-# no_answer_text 覆盖;此常量仅作配置缺省与模板渲染默认。
+# 无答案话术默认值(与筑基侧 623eb4f94 职责收口同源):检索层是共享组件,
+# 只回结构化状态(answer 空 + no_evidence/out_of_scope 标记),对外文案由
+# 各 pack 工具层负责——KG 侧经 settings no_answer_text 覆盖,metrology
+# 兜底走自己的 no_evidence_notice。此常量仅作配置缺省与模板渲染默认,
+# 不是检索层自己对外说话。
 _NO_ANSWER_TEXT = "知识库中未找到相关内容,请联系相关业务人员人工确认"
 
 
@@ -880,68 +882,6 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
                 _sup_added,
             )
 
-    # 文档实体收敛后零召回:实体指向的文档已删/未解析,或语义查询与
-    # 该文档全部片段都不相似——放开范围全库重查一轮,不能空手而归
-    # (标注短路/答案生成在 kb_search 层,这里保证 chunks 有料)。
-    if auto_doc_scope is not None and not chunks and vector_enabled:
-        _stage(
-            "kb_search.vector",
-            "指定文档内零召回,放开范围全库检索…",
-            {"kb": kb.get("name") or "", "docScope": len(auto_doc_scope or set())},
-        )
-        diagnostics["docScopeRelaxed"] = True
-        _t0 = time.monotonic()
-        _err = None
-        k = top_k or int(_cfg(app_state, "vector_top_k", 5))  # 先绑定:finally 引用它
-        try:
-            vector = runtime.get_vector(app_state)
-            qvec = app_state.llm_client.embeddings(
-                [query], conv_id=conv_id, stage="kg.query_embed", mode="query")[0]
-            hits = sorted(vector.search(kb["id"], qvec, top_k=k),
-                          key=lambda h: float(h.get("score") or 0.0), reverse=True)
-            # 同父块去重(与主路同款):同一章多个子段只留最高分,
-            # 不让同章挤占全部名额
-            _seen_parents = set()
-            hits = [h for h in hits
-                    if (p := str(h.get("chunkId") or "").split("#", 1)[0])
-                    not in _seen_parents and not _seen_parents.add(p)]
-            _doc_names = {d["id"]: d["filename"]
-                          for d in store.list_documents(kb["id"])}
-            for h in hits:
-                h["docName"] = _doc_names.get(h.get("docId") or "", "")
-            chunks = hits
-            diagnostics["parentContextHits"] = _apply_parent_context(store, hits)
-        except Exception as e:
-            _err = str(e)
-            logger.warning("文档收敛回退全库检索失败", exc_info=True)
-        finally:
-            _log_retrieval_call(
-                app_state, CT_VECTOR, f"{_vector_backend()}:search",
-                request_data={"stage": "kg.vector_search", "kbId": kb["id"],
-                              "kb": kb.get("name"), "topK": k,
-                              "query": query[:500], "docScopeRelaxed": True},
-                response_data={"hits": len(chunks),
-                               "results": [
-                                   {"doc": h.get("docName") or h.get("docId") or "(未知文档)",
-                                    "seq": h.get("seq"),
-                                    "score": round(float(h.get("score") or 0.0), 4),
-                                    "text": (h.get("text") or "").strip()[:400]}
-                                   for h in chunks]},
-                duration_ms=int((time.monotonic() - _t0) * 1000),
-                error=_err, conv_id=conv_id)
-
-    # 兜底的兜底(与筑基侧 9ad54365 同源):图谱有命中但片段路空手
-    # (seeds 命中使上文零命中兜底未触发,而向量未启用/失败/零召回)时,
-    # 整轮回答只剩三元组可依——反向包含第 4 级匹配与意图拆词上线后,
-    # 这类"种子命中、向量未开"的库会常态化出现。仍走全文捞原文,保证
-    # "有命中也有片段";开关与零命中路共用。
-    if not chunks and not fulltext_hits and _fulltext_on:
-        fulltext_hits = _run_fulltext(
-            "图谱命中无片段,全文检索文档片段兜底…", reason="seeds_hit_but_no_chunks"
-        )
-        chunks.extend(fulltext_hits)
-        diagnostics["fulltextHits"] = len(fulltext_hits)
-
     # 主题文档族回填(图谱枚举主路):族类问题(问某对象"涉及哪些文档/依据
     # 哪些文件")的答案是一族文档,不是单点片段——向量 top-k 在 0.6x 分数
     # 带里挤不出整族。图谱里有正确的结构:对象类别节点的 sourceDocs 就是
@@ -1084,6 +1024,67 @@ def hybrid_retrieve(app_state, kb: Dict[str, Any], query: str,
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"族内取段失败(不阻断): {e}")
 
+    # 文档实体收敛后零召回:实体指向的文档已删/未解析,或语义查询与
+    # 该文档全部片段都不相似——放开范围全库重查一轮,不能空手而归
+    # (标注短路/答案生成在 kb_search 层,这里保证 chunks 有料)。
+    if auto_doc_scope is not None and not chunks and vector_enabled:
+        _stage(
+            "kb_search.vector",
+            "指定文档内零召回,放开范围全库检索…",
+            {"kb": kb.get("name") or "", "docScope": len(auto_doc_scope or set())},
+        )
+        diagnostics["docScopeRelaxed"] = True
+        _t0 = time.monotonic()
+        _err = None
+        k = top_k or int(_cfg(app_state, "vector_top_k", 5))  # 先绑定:finally 引用它
+        try:
+            vector = runtime.get_vector(app_state)
+            qvec = app_state.llm_client.embeddings(
+                [query], conv_id=conv_id, stage="kg.query_embed", mode="query")[0]
+            hits = sorted(vector.search(kb["id"], qvec, top_k=k),
+                          key=lambda h: float(h.get("score") or 0.0), reverse=True)
+            # 同父块去重(与主路同款):同一章多个子段只留最高分,
+            # 不让同章挤占全部名额
+            _seen_parents = set()
+            hits = [h for h in hits
+                    if (p := str(h.get("chunkId") or "").split("#", 1)[0])
+                    not in _seen_parents and not _seen_parents.add(p)]
+            _doc_names = {d["id"]: d["filename"]
+                          for d in store.list_documents(kb["id"])}
+            for h in hits:
+                h["docName"] = _doc_names.get(h.get("docId") or "", "")
+            chunks = hits
+            diagnostics["parentContextHits"] = _apply_parent_context(store, hits)
+        except Exception as e:
+            _err = str(e)
+            logger.warning("文档收敛回退全库检索失败", exc_info=True)
+        finally:
+            _log_retrieval_call(
+                app_state, CT_VECTOR, f"{_vector_backend()}:search",
+                request_data={"stage": "kg.vector_search", "kbId": kb["id"],
+                              "kb": kb.get("name"), "topK": k,
+                              "query": query[:500], "docScopeRelaxed": True},
+                response_data={"hits": len(chunks),
+                               "results": [
+                                   {"doc": h.get("docName") or h.get("docId") or "(未知文档)",
+                                    "seq": h.get("seq"),
+                                    "score": round(float(h.get("score") or 0.0), 4),
+                                    "text": (h.get("text") or "").strip()[:400]}
+                                   for h in chunks]},
+                duration_ms=int((time.monotonic() - _t0) * 1000),
+                error=_err, conv_id=conv_id)
+
+    # 兜底的兜底(与筑基侧 9ad54365 同源):图谱有命中但片段路空手
+    # (seeds 命中使上文零命中兜底未触发,而向量未启用/失败/零召回)时,
+    # 整轮回答只剩三元组可依——反向包含第 4 级匹配与意图拆词上线后,
+    # 这类"种子命中、向量未开"的库会常态化出现。仍走全文捞原文,保证
+    # "有命中也有片段";开关与零命中路共用。
+    if not chunks and not fulltext_hits and _fulltext_on:
+        fulltext_hits = _run_fulltext(
+            "图谱命中无片段,全文检索文档片段兜底…", reason="seeds_hit_but_no_chunks"
+        )
+        chunks.extend(fulltext_hits)
+        diagnostics["fulltextHits"] = len(fulltext_hits)
     return {"intent": intent, "seeds": seeds, "subgraph": subgraph,
             "chunks": chunks,
             # 主题文档清单(图谱枚举):回答层按清单组织体系答案,不与片段竞争
@@ -1526,8 +1527,12 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
         )
         if intent.get("out_of_scope"):
             _stage("kb_search.out_of_scope", "问题超出知识库收录范围,建议人工确认")
+            # 检索层只回状态(与筑基侧 623eb4f94 职责收口同源):answer 留空,
+            # 对外文案由调用它的 pack 工具层定(metrology 走拒答话术配置,
+            # kb_search/REST 走 no_answer_text)——组件不越权说话
             return {
-                "answer": "知识库中未找到相关内容,请联系相关业务人员人工确认",
+                "answer": "",
+                "no_evidence": True,
                 "cited_chunks": [],
                 "kb": {"id": kb["id"], "name": kb.get("name") or ""},
                 "intent": intent,
@@ -1611,7 +1616,13 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
         synthesis_mode=_syn_budget is not None,
     )
     temperature = int(_cfg(app_state, "answer_temperature", 30)) / 100.0
-    answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
+    if not (retrieved.get("chunks") or []):
+        # 零证据终态(与筑基侧 623eb4f94 同源):不调回答模型。此前零召回也
+        # 照常生成,模型会凭自身知识编出具体规程号(沙盘实测空库答出
+        # JJG 52—2013),证据红线失守;answer 留空由 pack 工具层定文案。
+        answer = ""
+    else:
+        answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
 
     # D29 块命中统计:被引用块([片段:N] 解析)hit_count+1——"哪些知识
     # 真被用"的治理数据。编号权威源=chunks 顺序;子块 id 去掉 #i 归到
@@ -1656,6 +1667,9 @@ def answer_question(app_state, kb: Dict[str, Any], query: str,
         ],
     }
     return {
+        # 统一状态标记:调用方(智能客服兜底/测试页)据它走无答案分支,
+        # 不再靠解析 answer 文案猜
+        "no_evidence": not bool(answer.strip()),
         # 出域前剥行内引用标记:正文不再展示 [片段:N]/[实体:X]
         "answer": strip_citation_marks(answer),
         # 被引用片段编号(从 answer 解析 [片段:N];编号权威源=sources.chunks 顺序)
@@ -1809,8 +1823,10 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         kb_scopes=kb_scopes, entity_candidates=candidates)
     if intent.get("out_of_scope"):
         _stage("kb_search.out_of_scope", "问题超出知识库收录范围,建议人工确认")
+        # 同单库短路:只回状态,话术归 pack 工具层(见 answer_question)
         return {
-            "answer": "知识库中未找到相关内容,请联系相关业务人员人工确认",
+            "answer": "",
+            "no_evidence": True,
             "cited_chunks": [],
             "kb": {"id": "", "name": "、".join(kb.get("name") or "" for kb in kbs)},
             "kbs": [{"id": kb["id"], "name": kb.get("name") or ""} for kb in kbs],
@@ -1967,7 +1983,11 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
         synthesis_mode=_syn_budget is not None,
     )
     temperature = int(_cfg(app_state, "answer_temperature", 30)) / 100.0
-    answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
+    if not (merged_chunks or []):
+        # 零证据终态:同单库口径,answer 留空由 pack 工具层定文案
+        answer = ""
+    else:
+        answer = _answer_llm(app_state, prompt, temperature, conv_id, on_delta)
 
     # D29 块命中统计:被引用块([片段:N] 解析)hit_count+1——"哪些知识
     # 真被用"的治理数据。编号权威源=chunks 顺序;子块 id 去掉 #i 归到
@@ -2016,6 +2036,8 @@ def answer_question_multi(app_state, kbs: List[Dict[str, Any]], query: str,
     return {
         # 出域前剥行内引用标记:同单库口径
         "answer": strip_citation_marks(answer),
+        # 统一状态标记:同单库口径
+        "no_evidence": not bool(answer.strip()),
         "cited_chunks": parse_cited_chunks(answer),
         # 展示兼容(前端卡片标题):跨库时 id 置空、name 拼接
         "kb": {"id": "", "name": "、".join(kb.get("name") or "" for kb in kbs)},

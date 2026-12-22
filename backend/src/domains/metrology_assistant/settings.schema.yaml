@@ -7,11 +7,6 @@ groups:
   - key: display
     title: 展示配置
     fields:
-      - key: no_evidence_notice
-        type: string
-        label: 无依据引导话术
-        placeholder: 已检索{tried_kb}，未找到相关资料。当前可咨询{labels}。请换个问法，或联系业务窗口人工确认。
-        help: 知识库检索无依据时的统一引导话术;占位符 {labels}=当前能力清单、{tried_kb}=已检索来源、{prefix}=检索前缀(无可用库时为空);留空用内置默认。改完即生效
       - key: welcome_title
         type: string
         label: 欢迎页标题
@@ -28,15 +23,6 @@ groups:
         placeholder: '[{"title":"强检判定","desc":"器具+用途","prompt":"...","icon":"search"}]'
         help: 欢迎页示例卡(JSON 数组,字段 title/desc/prompt/icon);留空用 manifest 默认。改完即生效,无需部署
 
-  - key: refusal
-    title: 拒答文案
-    fields:
-      - key: out_of_scope_refusal
-        type: string
-        label: 范围外拒答话术
-        placeholder: 暂无法回答该问题，您可咨询{labels}相关内容，或通过服务电话、线下业务窗口咨询
-        help: 超出服务范围的提问的拒答话术;留空用内置默认(表驱动,{labels} 自动注入当前能力清单)。改完即生效,无需部署
-
   - key: prompts
     title: 结论模板(Jinja2)
     fields:
@@ -50,3 +36,17 @@ groups:
         label: 变体结论模板
         placeholder: (留空用内置通用模板)
         help: 变体场景结论的 Jinja2 模板覆盖;可用变量 {{task}}/{{instrument}}/{{purpose}}/{{chunks}}/{{chunk_count}}/{{enum_desc}};留空用文件通用默认。改完即生效(60s)
+
+  - key: refusal
+    title: 拒答文案
+    fields:
+      - key: out_of_scope_refusal
+        type: string
+        label: 范围外拒答话术
+        placeholder: 暂无法回答该问题，您可咨询{labels}相关内容，或通过服务电话、线下业务窗口咨询
+        help: 超出服务范围的提问的拒答话术;留空用内置默认(表驱动,{labels} 自动注入当前能力清单)。改完即生效,无需部署
+      - key: no_evidence_notice
+        type: string
+        label: 无依据引导话术
+        placeholder: 已检索{tried_kb}，未找到相关资料。当前可咨询{labels}。请换个问法，或联系业务窗口人工确认。
+        help: 知识库检索无依据时的统一引导话术;占位符 {labels}=当前能力清单、{tried_kb}=已检索来源、{prefix}=检索前缀(无可用库时为空);留空用内置默认。改完即生效

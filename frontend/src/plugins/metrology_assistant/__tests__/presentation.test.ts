@@ -20,13 +20,17 @@ describe('metrology result presentation', () => {
       pack: 'metrology_assistant', type: 'kg_search_result', answer, sources: { chunks: [{}] },
     } })
     expect(view?.decision).toBe('属于强制检定')
-    expect(view?.answer).toContain('[片段:1]')
+    // 引用编号不在正文展示(2026-11-20 用户裁决,与筑基侧 5bfbd835e 同款):
+    // 展示层不拼 [片段:N],引用入口统一走结构化徽标
+    expect(view?.answer).not.toContain('[片段:1]')
+    expect(view?.answer).toContain('目录条款')
     expect(view?.answer).not.toContain('重复摘要')
   })
-  it('restores old metrology cards using their stored summary', () => {
+  it('restores old metrology cards using their stored summary with marks stripped', () => {
+    // 旧版答案同样剥行内引用标记:历史会话不再渲染 [片段:N]/[实体:X]
     expect(metrologyPresentation({ role: 'assistant', content: '旧结论 [片段:2]', dataResult: {
       type: 'kg_search_result', scenario: '强检判定',
-    } })?.answer).toBe('旧结论 [片段:2]')
+    } })?.answer).toBe('旧结论')
   })
   it('does not suppress text when no usable answer exists', () => {
     expect(metrologyPresentation({ role: 'assistant', dataResult: { type: 'kg_search_result', pack: 'metrology_assistant' } })).toBeNull()
@@ -94,10 +98,21 @@ describe('metrology result presentation', () => {
     expect(view?.rows).toHaveLength(20)
     expect(view?.rowTotal).toBe(30)
   })
-  it('falls back to text when a table artifact has no columns', () => {
-    expect(metrologyPresentation({ role: 'assistant', content: '保留摘要', dataResult: {
+  it('renders empty tables (no columns, no rows) as a clean notice too', () => {
+    // 列行全空的 metrology_table 同样是"查无数据":统一提示卡,
+    // 不再回落裸摘要(此前 columns:[] 走 null → 前端显示原始 content)
+    const view = metrologyPresentation({ role: 'assistant', content: '保留摘要', dataResult: {
       type: 'metrology_table', columns: [], rows: [],
-    } })).toBeNull()
+    } })
+    expect(view?.kind).toBe('notice')
+    expect(view?.answer).toContain('未找到符合条件的数据')
+  })
+  it('renders an empty-rows table as a clean notice instead of a bare empty table', () => {
+    const view = metrologyPresentation({ role: 'assistant', dataResult: {
+      type: 'metrology_table', columns: ['name'], rows: [],
+    } })
+    expect(view?.kind).toBe('notice')
+    expect(view?.answer).toContain('未找到符合条件的数据')
   })
 })
 

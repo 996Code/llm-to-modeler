@@ -69,7 +69,10 @@ def test_multi_out_of_scope_skips_retrieval(monkeypatch):
     ]
     result = retrieval.answer_question_multi(_app(None), kbs, "怎么申请营业执照")
     assert called["retrieval"] == 0
-    assert result["answer"] == "知识库中未找到相关内容,请联系相关业务人员人工确认"
+    # 检索层只回状态(2026-11-19 职责收口):answer 空 + no_evidence 标记,
+    # 对外文案由 pack 工具层决定
+    assert result["answer"] == ""
+    assert result["no_evidence"] is True
     assert result["cited_chunks"] == []
     assert result["chunks"] == []
     assert result["subgraph"] == {"nodes": [], "edges": []}
@@ -106,7 +109,9 @@ def test_multi_no_scope_decl_never_shortcuts(monkeypatch):
     )
     monkeypatch.setattr(retrieval, "hybrid_retrieve", lambda *a, **kw: {
         "intent": None, "seeds": [],
-        "subgraph": {"nodes": [], "edges": []}, "chunks": []})
+        "subgraph": {"nodes": [], "edges": []},
+        # 有证据才走综合回答链(2026-11-19 起零证据为确定性终态,不调 LLM)
+        "chunks": [{"chunkId": "c1", "docName": "d.md", "text": "内容", "score": 0.5}]})
     monkeypatch.setattr(retrieval, "_cfg", lambda *a, **kw: False)
     result = retrieval.answer_question_multi(
         _app(llm), [{**KB, "description": ""}], "怎么申请营业执照")
@@ -134,6 +139,45 @@ def test_single_out_of_scope_hoists_intent(monkeypatch):
     result = retrieval.answer_question(_app(None), dict(KB), "怎么申请营业执照")
     assert seen["scopes"] == ["强检目录：收录强制检定计量器具目录,仅回答强检目录归属类问题"]
     assert seen["rts"] == []  # 单库 relation_types 来自本库 schema
-    assert result["answer"] == "知识库中未找到相关内容,请联系相关业务人员人工确认"
+    # 检索层只回状态(2026-11-19 职责收口):answer 空 + no_evidence 标记,
+    # 对外文案由 pack 工具层决定
+    assert result["answer"] == ""
+    assert result["no_evidence"] is True
     assert result["kb"] == {"id": "kb-1", "name": "强检目录"}
     assert result["cited_chunks"] == []
+
+
+def test_zero_chunks_skips_answer_llm(monkeypatch):
+    """零证据终态(2026-11-19 职责收口):无任何命中时不进综合回答——
+    不烧 LLM、不越权组织话术,answer 空 + no_evidence 状态由 pack
+    工具层定文案。"""
+    llm = _IntentLLM(
+        {"entities": [], "keywords": [], "hop": 1, "out_of_scope": False},
+        chat_reply="不该被调用",
+    )
+    monkeypatch.setattr(retrieval, "hybrid_retrieve", lambda *a, **kw: {
+        "intent": None, "seeds": [],
+        "subgraph": {"nodes": [], "edges": []}, "chunks": []})
+    result = retrieval.answer_question_multi(
+        _app(llm), [{**KB, "description": ""}], "零命中问题"
+    )
+    assert llm.chat_calls == 0, "零证据不得调用综合回答 LLM"
+    assert result["answer"] == ""
+    assert result["no_evidence"] is True
+
+
+def test_single_zero_chunks_skips_answer_llm(monkeypatch):
+    """单库同款:零证据不调综合回答(沙盘实测空库曾让模型凭自身知识
+    编出具体规程号——证据红线)。"""
+    llm = _IntentLLM(
+        {"entities": [], "keywords": [], "hop": 1, "out_of_scope": False},
+        chat_reply="不该被调用",
+    )
+    monkeypatch.setattr(retrieval, "hybrid_retrieve", lambda *a, **kw: {
+        "intent": None, "seeds": [],
+        "subgraph": {"nodes": [], "edges": []}, "chunks": []})
+    result = retrieval.answer_question(
+        _app(llm), {**KB, "description": ""}, "零命中问题")
+    assert llm.chat_calls == 0, "零证据不得调用综合回答 LLM"
+    assert result["answer"] == ""
+    assert result["no_evidence"] is True

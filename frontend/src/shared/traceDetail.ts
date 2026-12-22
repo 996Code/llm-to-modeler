@@ -18,8 +18,59 @@ export interface DetailSection {
   text?: string               // 文本块
 }
 
+// PDF 抽取的符号字体字形常落在 Unicode 私有区(浏览器显示为问号/豆腐块)。
+// 最常见的是 Adobe Symbol 字体编码(F0xx):抽取器把 Ω/±/μ 等映射到
+// U+F020..U+F0FF——按官方 Symbol 编码表还原;其余私有区给 □ 占位。
+// (实测事故:CNAS 规程 PDF 片段"在 0.5\uF057电阻"实为"0.5Ω 电阻")
+const SYMBOL_FONT_MAP: Record<string, string> = {
+  '\uF020': ' ', '\uF021': '!', '\uF022': '\u2200', '\uF023': '#',
+  '\uF024': '\u2203', '\uF025': '%', '\uF026': '&', '\uF027': '\u220B',
+  '\uF028': '(', '\uF029': ')', '\uF02A': '\u2217', '\uF02B': '+',
+  '\uF02C': ',', '\uF02D': '\u2212', '\uF02E': '.', '\uF02F': '/',
+  '\uF030': '0', '\uF031': '1', '\uF032': '2', '\uF033': '3', '\uF034': '4',
+  '\uF035': '5', '\uF036': '6', '\uF037': '7', '\uF038': '8', '\uF039': '9',
+  '\uF03A': ':', '\uF03B': ';', '\uF03C': '<', '\uF03D': '=', '\uF03E': '>', '\uF03F': '?',
+  '\uF040': '\u2245',
+  '\uF041': '\u0391', '\uF042': '\u0392', '\uF043': '\u03A7', '\uF044': '\u0394',
+  '\uF045': '\u0395', '\uF046': '\u03A6', '\uF047': '\u0393', '\uF048': '\u0397',
+  '\uF049': '\u0399', '\uF04A': '\u03D1', '\uF04B': '\u039A', '\uF04C': '\u039B',
+  '\uF04D': '\u039C', '\uF04E': '\u039D', '\uF04F': '\u039F', '\uF050': '\u03A0',
+  '\uF051': '\u0398', '\uF052': '\u03A1', '\uF053': '\u03A3', '\uF054': '\u03A4',
+  '\uF055': '\u03A5', '\uF056': '\u03C2', '\uF057': '\u03A9', '\uF058': '\u039E',
+  '\uF059': '\u03A8', '\uF05A': '\u0396',
+  '\uF05B': '[', '\uF05C': '\u2234', '\uF05D': ']', '\uF05E': '\u22A5', '\uF05F': '_',
+  '\uF061': '\u03B1', '\uF062': '\u03B2', '\uF063': '\u03C7', '\uF064': '\u03B4',
+  '\uF065': '\u03B5', '\uF066': '\u03C6', '\uF067': '\u03B3', '\uF068': '\u03B7',
+  '\uF069': '\u03B9', '\uF06A': '\u03D5', '\uF06B': '\u03BA', '\uF06C': '\u03BB',
+  '\uF06D': '\u03BC', '\uF06E': '\u03BD', '\uF06F': '\u03BF', '\uF070': '\u03C0',
+  '\uF071': '\u03B8', '\uF072': '\u03C1', '\uF073': '\u03C3', '\uF074': '\u03C4',
+  '\uF075': '\u03C5', '\uF076': '\u03D6', '\uF077': '\u03C9', '\uF078': '\u03BE',
+  '\uF079': '\u03C8', '\uF07A': '\u03B6',
+  '\uF07B': '{', '\uF07C': '|', '\uF07D': '}', '\uF07E': '\u223C',
+  '\uF0A1': '\u03D2', '\uF0A2': '\u2032', '\uF0A3': '\u2264', '\uF0A4': '\u2044',
+  '\uF0A5': '\u221E', '\uF0A6': '\u0192', '\uF0A7': '\u2663', '\uF0A8': '\u2666',
+  '\uF0A9': '\u2665', '\uF0AA': '\u2660', '\uF0AB': '\u2194', '\uF0AC': '\u2190',
+  '\uF0AD': '\u2191', '\uF0AE': '\u2192', '\uF0AF': '\u2193',
+  '\uF0B0': '\u00B0', '\uF0B1': '\u00B1', '\uF0B2': '\u2033', '\uF0B3': '\u2265',
+  '\uF0B4': '\u00D7', '\uF0B5': '\u2217', '\uF0B6': '\u221D', '\uF0B7': '\u2202',
+  '\uF0B8': '\u2022', '\uF0B9': '\u00F7', '\uF0BA': '\u2260', '\uF0BB': '\u2261',
+  '\uF0BC': '\u2248', '\uF0BD': '\u2026',
+  '\uF0C5': '\u2229', '\uF0C6': '\u222A', '\uF0C7': '\u222B',
+  '\uF0D6': '\u221A', '\uF0DA': '\u2207', '\uF0DB': '\u00AE',
+}
+
+export function sanitizeGlyphs(s: string): string {
+  let out = ''
+  for (const c of s) {
+    const cp = c.codePointAt(0)!
+    if (cp >= 0xe000 && cp <= 0xf8ff) out += SYMBOL_FONT_MAP[c] ?? '\u25A1'
+    else out += c
+  }
+  return out
+}
+
 const clip = (s: unknown, n = 500): string => {
-  const t = String(s ?? '').trim()
+  const t = sanitizeGlyphs(String(s ?? '')).trim()
   return t.length > n ? `${t.slice(0, n)}…` : t
 }
 const pct = (v: unknown): string => `${Math.round(Number(v) * 100)}%`
@@ -127,7 +178,19 @@ function scalarRows(data: Record<string, unknown>, maxLen = 120): [string, strin
   return rows
 }
 
-// 向量化(kg.query_embed):输入 N 条 M 字 → 输出 N 条 D 维向量
+// 向量化调用:日志型是 llm,语义是"文本→向量"(输入 N 条 M 字 → 输出 N 条 D 维)。
+// stage 全集 = llm_client.embeddings 的调用点(kg.query_embed 检索向量化 /
+// kg.annotation_query 标注查询 / kg.annotation_embed 标注写入 / kg.embed 文档
+// 向量化 / kg.embed_probe 维度探测);漏一个就会按 LLM 格式化渲染成空明细
+// (与筑基侧 73251ee4c 同源)
+const EMBED_STAGES = new Set([
+  'kg.query_embed',
+  'kg.annotation_query',
+  'kg.annotation_embed',
+  'kg.embed',
+  'kg.embed_probe',
+])
+
 function fmtQueryEmbed(item: TraceCallLike): DetailSection[] {
   const req = item.requestData || {} as any
   const resp = item.responseData || {} as any
@@ -161,8 +224,8 @@ function fmtEventDetail(item: TraceCallLike): DetailSection[] {
 export function formatDetail(item: TraceCallLike): DetailSection[] {
   const stage = String(item.stage || '')
   if (!item.callType) return fmtEventDetail(item)   // 事件类:detail 有货才显示
-  // stage 特判优先于 llm:query_embed 虽是 llm 型调用,但语义是向量化
-  if (stage === 'kg.query_embed') return fmtQueryEmbed(item)
+  // stage 特判优先于 llm:向量化虽记在 llm 型日志,按 fmtQueryEmbed 展示
+  if (EMBED_STAGES.has(stage)) return fmtQueryEmbed(item)
   if (item.callType === 'llm') return fmtLlm(item)
   if (stage === 'kg.find_entities') return fmtFindEntities(item)
   if (stage === 'kg.subgraph') return fmtSubgraph(item)

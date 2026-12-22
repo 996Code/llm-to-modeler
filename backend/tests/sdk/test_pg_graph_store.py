@@ -405,6 +405,52 @@ def test_find_entities_reverse_containment_for_compound_terms(store):
     assert store.find_entities(kb, ["恒温水浴锅"]) == []
 
 
+def test_find_entities_hypernym_channel_on_all_four_layers(store):
+    """上位词通道四级全覆盖(与筑基侧 be51bf962 同款)。
+
+    extra.hypernyms 是独立车道(不进 aliases,避免被唯一指称纪律清掉),
+    四级匹配(精确/前缀/包含/反向包含)每级都要带它。此前本仓只接了前两
+    级:种子是"上位词+修饰"长串或只截到上位词前缀时,同族实体永远召不回
+    (沙盘实测:上位词"压力仪表",词"压力仪"与"压力仪表检定规程"均 0 命中)。
+    """
+    kb = _scope()
+
+    def _h(name, hyper, chunk="c1"):
+        return {**_ent(name, typ="instrument", chunk=chunk), "hypernyms": list(hyper)}
+
+    store.upsert_batch(kb, "doc",
+                       [_h("精密压力表", ["压力仪表"]),
+                        _h("数字压力计", ["压力仪表"]),
+                        _h("扭矩扳手", ["扭力工具"]),
+                        _ent("秒表", typ="instrument")],
+                       [])
+    family = {"精密压力表", "数字压力计"}
+
+    def names(term):
+        return {n["name"] for n in store.find_entities(kb, [term])}
+
+    # 写侧归一化:上位词按 normalize_name 落 extra(查询侧直接按词比)
+    lex = store.list_entity_aliases(kb)
+    assert lex["精密压力表"]["hypernyms"] == ["压力仪表"]
+    assert lex["秒表"]["hypernyms"] == []
+    # L1 精确:词=上位词 → 带出全部下位
+    assert names("压力仪表") == family
+    # L2 前缀:词是上位词的前缀 → 命中(此前本仓也通)
+    assert names("压力仪") == family
+    # L3 包含:上位词是词的子串 → 命中(此前本仓漏:返回空)
+    assert names("压力仪表检定规程") == family
+    # L4 反向包含:词是上位词的子串的"长串含上位词"形态(种子≥6 字)
+    assert names("关于压力仪表的相关要求") == family
+    # 词典召回同款带上位词通道(长名优先)
+    assert {h["name"] for h in store.search_entity_lexicon(kb, "压力仪表类器具有哪些")} >= family
+    # 无关词与无上位词实体不受影响
+    assert names("角膜曲率计") == set()
+    assert "秒表" not in names("压力仪表检定规程")
+    # 反向包含护栏:上位词过短(<4)不参与反向匹配——"表"级短词不被长串误含
+    store.upsert_batch(kb, "doc2", [_h("钢直尺", ["量具"]), _h("卷尺", ["尺"])], [])
+    assert store.find_entities(kb, ["这次培训讲了很多工具的使用方法"]) == []
+
+
 def test_search_entity_lexicon_bidirectional(store):
     """实体词典召回(提示词动态化,与筑基侧同源):问题 × 实体名/别名
     双向字面匹配。

@@ -566,18 +566,12 @@ async def upload_documents(
                                 "duplicateOf": dup["id"]})
                 continue
 
-            # 解析预检:能解析才收(坏文件当场拒,不进导入队列再炸)。
-            # ocr=False:预检只验坏文件,OCR 秒级耗时留给导入任务。
-            # 大文件跳过预检——pdfplumber 解析的内存开销远超文件本体,
-            # 几百 MB 在小内存容器里会打挂 app 进程;坏文件由导入任务
-            # 兜底报错(任务级失败不伤进程)
-            if size <= 64 * 1024 * 1024:
-                try:
-                    parse_to_text(filename, tmp_path.read_bytes(), ocr=False)
-                except Exception as e:
-                    results.append({"filename": f.filename, "ok": False,
-                                    "reason": f"解析失败: {e}"})
-                    continue
+            # 不做上传期解析预检(与筑基侧 dde9b62e3 同源):解析在导入任务里
+            # 跑——那边有并发控制(同库串行+kg-extract 线程池)与任务级失败
+            # 兜底,而预检的同步文本抽取跑在事件循环线程上,大 PDF 一次几秒
+            # 到几十秒,期间整个服务不响应任何请求(沙盘实测:1500 页 PDF
+            # 上传 4.8s,并发请求最大延迟 4.77s)。坏文件在导入任务里报错,
+            # 不伤进程。
 
             doc = store.create_document(
                 kb_id=kb_id, filename=filename, mime_type=mime_for(filename),
@@ -1168,6 +1162,12 @@ async def search(request: Request, payload: Dict[str, Any]):
                 retrieval.answer_question_multi,
                 request.app.state, target, query, conv_id=conv_id, top_k=top_k,
                 doc_filter=doc_filter)
+        # 无答案显示文案归端点层(与筑基侧 623eb4f94 职责收口同源):检索层
+        # 只回 answer 空 + no_evidence 状态;消费方读 KG settings 的
+        # no_answer_text 展示(默认原内置句),不解析答案文本猜状态
+        if not str(result.get("answer") or "").strip():
+            result["answer"] = retrieval._cfg(
+                request.app.state, "no_answer_text", retrieval._NO_ANSWER_TEXT)
         return result | {"user": user}
     except Exception as e:
         # 异常详情只进服务端日志;用户级端点不回显内部错误串(可能带

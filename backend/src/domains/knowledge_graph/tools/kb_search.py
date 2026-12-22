@@ -326,8 +326,14 @@ class KbSearchTool(Tool):
 
         sub = result.get("subgraph") or {}
         # 完整答案随制品持久化;summary 保留给历史与 LLM 上下文。
-        # 仅非空答案声明 card-only,缺失答案仍走既有摘要/图谱展示。
         answer = result.get("answer")
+        # 无答案话术归工具层(与筑基侧 623eb4f94 职责收口同源):检索层只回
+        # answer="" +no_evidence 状态,本 pack 对外文案读 KG settings
+        # (no_answer_text,默认原内置句)——组件不说人话,入口层统一口径
+        if not (isinstance(answer, str) and answer.strip()):
+            answer = retrieval._cfg(
+                self._app_state, "no_answer_text", retrieval._NO_ANSWER_TEXT)
+            result["answer"] = answer
         artifact = {
             "type": "kg_search_result",
             "kb": result["kb"],
