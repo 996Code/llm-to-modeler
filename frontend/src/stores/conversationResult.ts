@@ -21,7 +21,9 @@ export function applyConversationResult(result: SSEResult, state: ConversationRe
   if (result.intent === 'general') {
     state.messages.push({
       role: 'assistant',
-      content: result.summary,
+      // reply 是工具的完整文本回复(summary 是给历史/LLM 的摘要);reply 缺失
+      // 时回落 summary——此前只读 summary,闲聊工具的 reply 整段被丢
+      content: result.reply || result.summary,
     })
     return
   }

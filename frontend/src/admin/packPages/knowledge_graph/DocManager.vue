@@ -517,7 +517,10 @@ function onStatusFilterChange() {
   // 清空勾选:勾选里可能混着被筛掉的行,保留会导致"批量删除(N)"与可见行对不上
   selectedIds.value = []
 }
-const isFinal = (t: TaskItem) => ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(t.status)
+// 终态集与后端 task_store.FINAL_STATUSES 对齐:漏了 resumed(任务失败后已
+// 自动续跑为新任务,旧任务行是终态)会导致续跑后本行进度条永远转圈——
+// 轮询循环把非终态任务一直挂着,且不再触发列表刷新
+const isFinal = (t: TaskItem) => ['succeeded', 'failed', 'cancelled', 'interrupted', 'resumed'].includes(t.status)
 
 function fmtSize(bytes: number): string {
   return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)}MB` : `${Math.max(1, bytes / 1024) | 0}KB`
