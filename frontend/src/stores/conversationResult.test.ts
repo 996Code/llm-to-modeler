@@ -64,4 +64,16 @@ describe('applyConversationResult', () => {
       formattedData: { formCode: 'demo', valid: true },
     })
   })
+
+  it('general 路读工具完整回复 reply,reply 缺失才回落 summary', () => {
+    // reply 是工具的完整文本,summary 是给历史/LLM 的摘要——此前只读 summary,
+    // 闲聊工具的 reply 整段被丢(后端 nodes.py 的 general 结果两者都发)
+    const withReply = state()
+    applyConversationResult({ intent: 'general', reply: '这是完整回复', summary: '摘要' }, withReply)
+    expect(withReply.messages).toEqual([{ role: 'assistant', content: '这是完整回复' }])
+
+    const summaryOnly = state()
+    applyConversationResult({ intent: 'general', summary: '只有摘要' }, summaryOnly)
+    expect(summaryOnly.messages).toEqual([{ role: 'assistant', content: '只有摘要' }])
+  })
 })

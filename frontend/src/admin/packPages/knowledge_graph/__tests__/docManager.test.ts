@@ -22,4 +22,20 @@ describe('知识库文档列表 筛选与分页', () => {
   it('筛选变化回第 1 页并清空勾选', () => {
     expect(source).toMatch(/watch\(\[statusFilter, nameKeyword\][\s\S]*?docPage\.value = 1/)
   })
+
+  it('isFinal 终态集覆盖后端 FINAL_STATUSES(自动续跑落回 resumed 后进度条必须能收)', () => {
+    // 后端把 resumed 也算终态(任务自动续跑后的落点);前端漏认则该文档的
+    // 进度条一直转、轮询不收。两处终态定义跨层对齐,任一侧增删状态即红
+    const backend = readFileSync(
+      new URL('../../../../../../backend/src/services/task_store.py', import.meta.url), 'utf8')
+    const backendBlock = backend.match(/FINAL_STATUSES\s*=\s*\{([^}]*)\}/)?.[1] ?? ''
+    const backendStatuses = [...backendBlock.matchAll(/["']([a-z_]+)["']/g)].map((m) => m[1])
+    expect(backendStatuses.length).toBeGreaterThan(0)
+
+    const frontendBlock = source.match(/const isFinal = [^\n]*?=>\s*\[([^\]]*)\]/)?.[1] ?? ''
+    const frontendStatuses = new Set([...frontendBlock.matchAll(/["']([a-z_]+)["']/g)].map((m) => m[1]))
+    for (const status of backendStatuses) {
+      expect(frontendStatuses, `前端 isFinal 漏终态 ${status}`).toContain(status)
+    }
+  })
 })
